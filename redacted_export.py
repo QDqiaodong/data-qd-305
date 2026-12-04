@@ -16,11 +16,14 @@ arbitrary binary input, replacement counting and atomic whole-file output.
 * ``read_page(...)`` serves consecutive committed records from the export
   directory alone, with explicit stop reasons and revision policy.
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -47,6 +50,19 @@ _VOCAB2_NAME = 'vocab-2.bin'
 _BATCHES_DIR = 'batches'
 _STAGING_DIR = '.staging'
 _MANIFEST_FORMAT = 'rolling-export/1'
+
+
+def _validate_page_arguments(offset, min_revision, max_records, max_bytes):
+    """Shared parameter contract for RollingExport.read_page and
+    ProtectedArchive.read_page (same ranges and validation order)."""
+    if type(min_revision) is not int or min_revision not in (1, 2):
+        raise ValueError('min_revision must be 1 or 2')
+    if type(max_records) is not int or not 1 <= max_records <= PAGE_MAX_RECORDS:
+        raise ValueError('max_records must be between 1 and 64')
+    if type(max_bytes) is not int or not 1 <= max_bytes <= PAGE_MAX_BYTES:
+        raise ValueError('max_bytes must be between 1 and 256 KiB')
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError('invalid offset')
 
 
 class Redactor:
@@ -511,14 +527,7 @@ class RollingExport:
         (``byte_limit``).  ``next_offset`` is the original source offset of
         the first undelivered record (or ``committed_offset`` at the boundary).
         """
-        if type(min_revision) is not int or min_revision not in (1, 2):
-            raise ValueError('min_revision must be 1 or 2')
-        if type(max_records) is not int or not 1 <= max_records <= PAGE_MAX_RECORDS:
-            raise ValueError('max_records must be between 1 and 64')
-        if type(max_bytes) is not int or not 1 <= max_bytes <= PAGE_MAX_BYTES:
-            raise ValueError('max_bytes must be between 1 and 256 KiB')
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise ValueError('invalid offset')
+        _validate_page_arguments(offset, min_revision, max_records, max_bytes)
 
         manifest = self._load_manifest()
         committed_offset = manifest['committed_offset']
@@ -597,3 +606,670 @@ class RollingExport:
             position += 1
 
         return {'records': records, 'next_offset': next_offset, 'reason': reason}
+
+
+# ---------------------------------------------------------------------------
+# ProtectedArchive: three-disk redundant sealing of a final RollingExport
+# ---------------------------------------------------------------------------
+
+_ARCHIVE_FORMAT = 'protected-archive/1'
+_ARCHIVE_MANIFEST_NAME = 'archive.json'
+_ARCHIVE_BODY_NAME = 'body.bin'
+_ARCHIVE_DOMAIN_COUNT = 3
+_DISK_NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+
+
+class _RecordMaterialUnavailable(Exception):
+    """Internal signal: a sealed record has no verifiable disk material."""
+
+
+def _valid_disk_name(name):
+    return isinstance(name, str) and _DISK_NAME_RE.match(name) is not None
+
+
+def _absolute_path(value):
+    """Normalize a caller-supplied absolute filesystem path."""
+    if isinstance(value, (str, os.PathLike)):
+        text = os.fspath(value)
+    else:
+        raise ValueError('disk path must be an absolute directory path')
+    if not os.path.isabs(text):
+        raise ValueError('disk path must be absolute: %r' % (text,))
+    return Path(os.path.abspath(text))
+
+
+def _path_contains(parent, child):
+    """True when ``child`` equals ``parent`` or lives below it."""
+    try:
+        return os.path.commonpath([os.fspath(parent), os.fspath(child)]) == os.fspath(parent)
+    except ValueError:
+        # Different drives / incompatible paths.
+        return False
+
+
+class ProtectedArchive:
+    """A sealed archive whose body is spread over three independent disks.
+
+    The control directory (``control_root``) is the only metadata home: it
+    stores the sealed manifest with original offsets, approved rule
+    revisions, per-record SHA-256 digests and every disk location.  The
+    redacted body stream of total length ``B`` is split into four quarters
+    and the three registered disks each carry exactly three quarters with
+    every quarter held by two disks::
+
+        sorted name n0 -> Q0 Q1 Q2   (missing Q3)
+        sorted name n1 -> Q0 Q1 Q3   (missing Q2)
+        sorted name n2 -> Q0 Q2 Q3   (missing Q1)
+
+    Hence any single disk being offline (or its reads being truncated or
+    checksum-invalid) still leaves every record reconstructable from the
+    other two disks, while each disk body is at most ``ceil(3B/4)`` bytes.
+    A record is always reassembled and its whole bytes verified against the
+    sealed digest before delivery.
+    """
+
+    def __init__(self, control_root):
+        self.root = Path(control_root)
+
+    # -- control manifest ---------------------------------------------------
+
+    def _manifest_path(self):
+        return self.root / _ARCHIVE_MANIFEST_NAME
+
+    def _load_archive(self):
+        try:
+            with open(self._manifest_path(), 'rb') as handle:
+                manifest = json.load(handle)
+        except FileNotFoundError:
+            raise ValueError(
+                'ProtectedArchive is not sealed in %s; call seal(export_root, domains)'
+                % self.root)
+        except json.JSONDecodeError as error:
+            raise ValueError('invalid protected archive manifest') from error
+        if (not isinstance(manifest, dict)
+                or manifest.get('format') != _ARCHIVE_FORMAT
+                or manifest.get('sealed') is not True):
+            raise ValueError('invalid protected archive manifest')
+        return manifest
+
+    def _write_archive_atomic(self, manifest):
+        self.root.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix='.archive-', suffix='.tmp',
+                                        dir=str(self.root))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(json.dumps(manifest, separators=(',', ':'),
+                                        sort_keys=True).encode('utf-8'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._manifest_path())
+            _fsync_directory(self.root)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _positions(manifest):
+        """One committed snapshot of registered disk locations for a call."""
+        return {name: Path(info['path']) for name, info in manifest['domains'].items()}
+
+    @staticmethod
+    def _prepare_empty_disk_dir(path, label):
+        if not path.exists():
+            raise ValueError('disk directory for %s does not exist: %s' % (label, path))
+        if not path.is_dir():
+            raise ValueError('disk path for %s is not a directory: %s' % (label, path))
+        if any(path.iterdir()):
+            raise ValueError('disk directory for %s must be empty: %s' % (label, path))
+
+    @staticmethod
+    def _assert_disjoint(paths_with_labels):
+        items = list(paths_with_labels)
+        for i, (label_i, path_i) in enumerate(items):
+            for label_j, path_j in items[i + 1:]:
+                if _path_contains(path_i, path_j) or _path_contains(path_j, path_i):
+                    raise ValueError(
+                        'directories must be independent and disjoint: %s (%s) vs %s (%s)'
+                        % (label_i, path_i, label_j, path_j))
+
+    # -- sealing ------------------------------------------------------------
+
+    def seal(self, export_root, domains):
+        """Copy a final RollingExport into the three-disk protected archive.
+
+        Returns ``None``.  Raises ``ValueError`` for invalid arguments or
+        archive state; genuine source/disk I/O errors propagate unchanged.
+        """
+        if not isinstance(domains, Mapping):
+            raise ValueError('domains must be a mapping of exactly three disk names '
+                             'to absolute directory paths')
+        domain_map = dict(domains)
+        if len(domain_map) != _ARCHIVE_DOMAIN_COUNT:
+            raise ValueError('domains must map exactly three disk names to directories')
+        names = list(domain_map)
+        for name in names:
+            if not _valid_disk_name(name):
+                raise ValueError(
+                    'invalid disk name %r: use 1–32 letters, digits, "_" or "-"'
+                    % (name,))
+
+        disk_paths = {name: _absolute_path(domain_map[name]) for name in names}
+        for name in names:
+            self._prepare_empty_disk_dir(disk_paths[name], 'disk %s' % name)
+
+        control = Path(os.path.abspath(os.fspath(self.root)))
+        control.mkdir(parents=True, exist_ok=True)
+        if self._manifest_path().exists():
+            raise ValueError('this control directory already seals one archive')
+
+        self._assert_disjoint(
+            [('control', control)] + [('disk %s' % n, disk_paths[n]) for n in names])
+
+        # Accept either the export root path or the RollingExport handle.
+        if isinstance(export_root, RollingExport):
+            source_export = export_root
+            export_root_path = Path(source_export.root)
+            source_manifest = source_export._load_manifest()
+        else:
+            export_root_path = Path(export_root)
+            source_export = RollingExport(export_root_path)
+            source_manifest = source_export._load_manifest()
+        if source_manifest.get('format') != _MANIFEST_FORMAT:
+            raise ValueError('seal only supports baseline rolling-export/1 directories')
+        if source_manifest.get('final') is not True:
+            raise ValueError('seal requires a RollingExport committed with final=True')
+
+        # Quarter boundaries from the total redacted body length B.  The
+        # cuts use ceil(k*B/4), so every quarter is at most ceil(B/4) and a
+        # disk holding three quarters never exceeds ceil(3B/4) body bytes.
+        #
+        # Pass 1: each committed batch index.json is opened exactly once (at
+        # most twice by contract) and its compact entries are retained.  This
+        # keeps sealing efficient for exports with many small batches.
+        ordered_records = []
+        body_total = 0
+        for batch in source_manifest['batches']:
+            index_path = export_root_path / _BATCHES_DIR / batch['dir'] / 'index.json'
+            with open(index_path, 'rb') as handle:
+                entries = json.load(handle)
+            if not isinstance(entries, list):
+                raise ValueError('invalid batch index: %s' % batch['dir'])
+            for entry in entries:
+                ordered_records.append((batch['dir'], entry))
+                body_total += int(entry['len'])
+
+        cuts = [0,
+                (body_total + 3) // 4,
+                (2 * body_total + 3) // 4,
+                (3 * body_total + 3) // 4,
+                body_total]
+        quarter_ranges = [(cuts[q], cuts[q + 1]) for q in range(4)]
+
+        # Deterministic role assignment by sorted disk name.  Each disk gets
+        # three quarters; each quarter ends up on exactly two disks.
+        role_quarters = ((0, 1, 2), (0, 1, 3), (0, 2, 3))
+        sorted_names = sorted(names)
+        domain_quarters = {
+            name: role_quarters[index] for index, name in enumerate(sorted_names)
+        }
+
+        disk_base = {}
+        disk_length = {}
+        for name in names:
+            base = 0
+            bases = {}
+            for q in domain_quarters[name]:
+                bases[q] = base
+                base += cuts[q + 1] - cuts[q]
+            disk_base[name] = bases
+            disk_length[name] = base
+
+        quarter_meta = []
+        quarter_hashes = [hashlib.sha256() for _ in range(4)]
+        for q in range(4):
+            q_start, q_end = quarter_ranges[q]
+            copies = {}
+            for name in names:
+                if q in disk_base[name]:
+                    copies[name] = {
+                        'off': disk_base[name][q],
+                        'len': q_end - q_start,
+                    }
+            quarter_meta.append({
+                'q': q,
+                'start': q_start,
+                'end': q_end,
+                'len': q_end - q_start,
+                'sha256': None,
+                'copies': copies,
+            })
+
+        body_handles = {
+            name: open(disk_paths[name] / _ARCHIVE_BODY_NAME, 'wb')
+            for name in names
+        }
+        records_meta = []
+        try:
+            # Pass 2: stream each record's exact redacted bytes from its
+            # batch data.bin, hash the whole record, and route its quarter
+            # segments to both holder disks.  index.json is not reopened.
+            stream_pos = 0
+            current_batch = None
+            data_handle = None
+            try:
+                for batch_dir, entry in ordered_records:
+                    if batch_dir != current_batch:
+                        if data_handle is not None:
+                            data_handle.close()
+                        data_handle = open(
+                            export_root_path / _BATCHES_DIR / batch_dir / 'data.bin', 'rb')
+                        current_batch = batch_dir
+                    rec_start = int(entry['start'])
+                    rec_end = int(entry['end'])
+                    revision = int(entry['revision'])
+                    data_off = int(entry['off'])
+                    data_len = int(entry['len'])
+
+                    data_handle.seek(data_off)
+                    data = data_handle.read(data_len)
+                    if len(data) != data_len:
+                        raise OSError(
+                            'committed record data is truncated in batch %s' % batch_dir)
+
+                    records_meta.append({
+                        'start': rec_start,
+                        'end': rec_end,
+                        'revision': revision,
+                        'stream_off': stream_pos,
+                        'len': data_len,
+                        'sha256': hashlib.sha256(data).hexdigest(),
+                    })
+
+                    rec_end_stream = stream_pos + data_len
+                    for q in range(4):
+                        q_start, q_end = quarter_ranges[q]
+                        lo = max(stream_pos, q_start)
+                        hi = min(rec_end_stream, q_end)
+                        if lo >= hi:
+                            continue
+                        segment = data[lo - stream_pos:hi - stream_pos]
+                        quarter_hashes[q].update(segment)
+                        segment_offset_in_quarter = lo - q_start
+                        for name, loc in quarter_meta[q]['copies'].items():
+                            out = body_handles[name]
+                            out.seek(int(loc['off']) + segment_offset_in_quarter)
+                            out.write(segment)
+                    stream_pos = rec_end_stream
+
+                if data_handle is not None:
+                    data_handle.close()
+                    data_handle = None
+            finally:
+                if data_handle is not None:
+                    data_handle.close()
+
+            for name, handle in body_handles.items():
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.close()
+                body_handles[name] = None
+
+            for q in range(4):
+                quarter_meta[q]['sha256'] = quarter_hashes[q].hexdigest()
+
+            for name in names:
+                actual_size = (disk_paths[name] / _ARCHIVE_BODY_NAME).stat().st_size
+                if actual_size != disk_length[name]:
+                    raise OSError(
+                        'sealed disk %s body length %d does not match layout %d'
+                        % (name, actual_size, disk_length[name]))
+
+            manifest = {
+                'format': _ARCHIVE_FORMAT,
+                'sealed': True,
+                'source_format': _MANIFEST_FORMAT,
+                'B': body_total,
+                'committed_offset': source_manifest['committed_offset'],
+                'cut': source_manifest['cut'],
+                'record_count': len(records_meta),
+                'switch_seq': 0,
+                'domains': {
+                    name: {
+                        'path': str(disk_paths[name]),
+                        'file': _ARCHIVE_BODY_NAME,
+                        'length': disk_length[name],
+                        'quarters': list(domain_quarters[name]),
+                    }
+                    for name in names
+                },
+                'quarters': quarter_meta,
+                'records': records_meta,
+            }
+            # The manifest is the single commit point; readers only ever see
+            # the previous (absent) or this complete archive.
+            self._write_archive_atomic(manifest)
+            return None
+        except BaseException:
+            for handle in body_handles.values():
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+            for name in names:
+                try:
+                    (disk_paths[name] / _ARCHIVE_BODY_NAME).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+    # -- material reconstruction -------------------------------------------
+
+    def _read_body_segment(self, body_path, offset, length):
+        """Read exactly ``length`` bytes; short reads are truncation errors."""
+        with open(body_path, 'rb') as handle:
+            handle.seek(offset)
+            chunk = handle.read(length)
+        if len(chunk) != length:
+            raise OSError('truncated archive body: %s' % body_path)
+        return chunk
+
+    def _reconstruct_record(self, manifest, positions, record, excluded=frozenset()):
+        """Reassemble one record from committed disk positions and verify it.
+
+        Segments are read from the two holders of each overlapped quarter;
+        every combination is tried until the whole-record SHA-256 matches
+        the sealed digest.  Missing disks, read errors, truncation and
+        checksum failures all remove a copy from consideration.
+
+        Raises ``_RecordMaterialUnavailable`` when no verifiable assembly
+        exists from the allowed positions.
+        """
+        rec_start = int(record['stream_off'])
+        rec_end = rec_start + int(record['len'])
+        plan = []
+        for qinfo in manifest['quarters']:
+            lo = max(rec_start, int(qinfo['start']))
+            hi = min(rec_end, int(qinfo['end']))
+            if lo < hi:
+                plan.append((qinfo, lo, hi))
+
+        candidates = []
+        for qinfo, lo, hi in plan:
+            segment_len = hi - lo
+            in_quarter = lo - int(qinfo['start'])
+            options = []
+            for disk_name, loc in qinfo['copies'].items():
+                if disk_name in excluded:
+                    continue
+                disk_path = positions.get(disk_name)
+                if disk_path is None:
+                    continue
+                try:
+                    segment = self._read_body_segment(
+                        disk_path / manifest['domains'][disk_name]['file'],
+                        int(loc['off']) + in_quarter,
+                        segment_len)
+                except OSError:
+                    # Disk offline / unreadable / truncated: this material is
+                    # unavailable; the other holder may still provide it.
+                    continue
+                options.append(segment)
+            if not options:
+                raise _RecordMaterialUnavailable(
+                    'record starting at original offset %d has no readable segment'
+                    % record['start'])
+            candidates.append(options)
+
+        expected_digest = record['sha256']
+        expected_len = int(record['len'])
+
+        def search(index, parts):
+            if index == len(candidates):
+                data = b''.join(parts)
+                if (len(data) == expected_len
+                        and hashlib.sha256(data).hexdigest() == expected_digest):
+                    return data
+                return None
+            for option in candidates[index]:
+                parts.append(option)
+                recovered = search(index + 1, parts)
+                if recovered is not None:
+                    return recovered
+                parts.pop()
+            return None
+
+        recovered = search(0, [])
+        if recovered is None:
+            raise _RecordMaterialUnavailable(
+                'record starting at original offset %d failed content verification'
+                % record['start'])
+        return recovered
+
+    def _all_records_recoverable(self, manifest, positions, excluded=frozenset()):
+        for record in manifest['records']:
+            try:
+                self._reconstruct_record(manifest, positions, record, excluded)
+            except _RecordMaterialUnavailable:
+                return False
+        return True
+
+    # -- delivery -----------------------------------------------------------
+
+    def read_page(self, offset, min_revision, max_records, max_bytes):
+        """Read consecutive sealed records with the RollingExport stop rules.
+
+        Parameter ranges, page shape, offset rules and stop-point priority
+        are identical to ``RollingExport.read_page``; the terminal boundary
+        is the seal-time final boundary (``eof``).  If every original stop
+        condition is passed but the next record cannot be reassembled and
+        verified, the page returns ``archive_unavailable`` with the already
+        delivered whole records retained and ``next_offset`` at the start
+        of the undelivered record.
+        """
+        _validate_page_arguments(offset, min_revision, max_records, max_bytes)
+
+        manifest = self._load_archive()
+        # One call uses one consistent set of committed disk positions.
+        positions = self._positions(manifest)
+        records_meta = manifest['records']
+        committed_offset = int(manifest['committed_offset'])
+
+        if offset == committed_offset:
+            index = len(records_meta)
+        else:
+            index = None
+            for position, record in enumerate(records_meta):
+                if record['start'] == offset:
+                    index = position
+                    break
+                if record['start'] > offset:
+                    break
+            if index is None:
+                raise ValueError('offset is not a committed record boundary')
+
+        page_records = []
+        byte_budget = max_bytes
+        position = index
+        next_offset = offset
+        reason = None
+
+        while True:
+            if position >= len(records_meta):
+                # The sealed export is final: its boundary is always eof.
+                reason = 'eof'
+                next_offset = committed_offset
+                break
+
+            if len(page_records) >= max_records:
+                reason = 'record_limit'
+                next_offset = records_meta[position]['start']
+                break
+
+            record = records_meta[position]
+
+            # Original stop priority: policy and byte budget are decided from
+            # sealed metadata BEFORE any body material is read.
+            if record['revision'] < min_revision:
+                reason = 'policy_blocked'
+                next_offset = record['start']
+                break
+
+            if record['len'] > byte_budget:
+                reason = 'byte_limit'
+                next_offset = record['start']
+                break
+
+            try:
+                data = self._reconstruct_record(manifest, positions, record)
+            except _RecordMaterialUnavailable:
+                reason = 'archive_unavailable'
+                next_offset = record['start']
+                break
+
+            page_records.append({
+                'start': record['start'],
+                'end': record['end'],
+                'data': data,
+                'approved_revision': record['revision'],
+            })
+            byte_budget -= record['len']
+            position += 1
+
+        return {'records': page_records, 'next_offset': next_offset, 'reason': reason}
+
+    # -- retirement judgement and disk takeover -----------------------------
+
+    def retirement_check(self):
+        """Judge whether the archive can tolerate one more disk loss.
+
+        Uses one snapshot of committed positions at call start and actually
+        reads/verifies every record under each single-disk-loss hypothesis.
+        Returns ``{"ready": bool, "blocked_if_lost": [names sorted]}``; a
+        disk name is listed when losing it leaves at least one record that
+        the remaining two disks cannot restore and verify.
+        """
+        manifest = self._load_archive()
+        positions = self._positions(manifest)
+        blocked = []
+        for name in sorted(manifest['domains']):
+            if not self._all_records_recoverable(
+                    manifest, positions, excluded={name}):
+                blocked.append(name)
+        return {'ready': not blocked, 'blocked_if_lost': blocked}
+
+    def replace_domain(self, name, replacement, *, before_switch=None):
+        """Take registered disk ``name`` over to a fresh empty directory.
+
+        The disk's body is rebuilt byte-for-byte from the other two
+        registered disks (so the old disk may already be offline), written
+        and verified in ``replacement``; the prospective three-disk
+        combination is then checked to survive any single loss.  Only after
+        the optional ``before_switch`` callback returns is the control
+        manifest atomically switched to the new location.
+
+        Returns ``None``.  Invalid arguments/state raise ``ValueError``;
+        I/O errors and callback exceptions propagate unchanged.  Any
+        failure before the atomic switch leaves the previous registration
+        in place, so reopening retries with another empty directory.
+        """
+        manifest = self._load_archive()
+        if not _valid_disk_name(name) or name not in manifest['domains']:
+            raise ValueError('unknown registered disk name: %r' % (name,))
+        if before_switch is not None and not callable(before_switch):
+            raise ValueError('before_switch must be a zero-argument callable')
+
+        repl_path = _absolute_path(replacement)
+        self._prepare_empty_disk_dir(repl_path, 'replacement')
+
+        control = Path(os.path.abspath(os.fspath(self.root)))
+        old_info = manifest['domains'][name]
+        old_registered_path = Path(old_info['path'])
+        self._assert_disjoint(
+            [('control', control),
+             ('old disk %s' % name, old_registered_path)]
+            + [('registered disk %s' % other, Path(info['path']))
+               for other, info in manifest['domains'].items() if other != name]
+            + [('replacement', repl_path)])
+
+        positions = self._positions(manifest)
+        qinfo_by_q = {qinfo['q']: qinfo for qinfo in manifest['quarters']}
+        assigned_qs = list(old_info['quarters'])
+        body_file_name = old_info.get('file', _ARCHIVE_BODY_NAME)
+        new_body_path = repl_path / body_file_name
+
+        # Rebuild the replaced disk's exact body layout from donor disks.
+        with open(new_body_path, 'wb') as out:
+            for q in assigned_qs:
+                qinfo = qinfo_by_q[q]
+                target_loc = qinfo['copies'][name]
+                segment = None
+                preserved_error = None
+                # Every assigned quarter has at least one other holder; try
+                # donors in a deterministic order and require digest match.
+                donors = sorted(donor for donor in qinfo['copies'] if donor != name)
+                for donor in donors:
+                    try:
+                        candidate = self._read_body_segment(
+                            positions[donor] / manifest['domains'][donor]['file'],
+                            int(qinfo['copies'][donor]['off']),
+                            int(qinfo['len']))
+                    except OSError as error:
+                        preserved_error = error
+                        continue
+                    if hashlib.sha256(candidate).hexdigest() == qinfo['sha256']:
+                        segment = candidate
+                        break
+                    preserved_error = ValueError(
+                        'quarter %d checksum mismatch while rebuilding from disk %s'
+                        % (q, donor))
+                if segment is None:
+                    if isinstance(preserved_error, OSError):
+                        raise preserved_error
+                    raise ValueError(
+                        'cannot rebuild disk %s quarter %d from the other disks'
+                        % (name, q))
+                out.seek(int(target_loc['off']))
+                out.write(segment)
+            out.flush()
+            os.fsync(out.fileno())
+
+        # Verify the newly written material by reading it back.
+        if new_body_path.stat().st_size != int(old_info['length']):
+            raise OSError(
+                'replacement disk %s body length does not match registered layout'
+                % name)
+        with open(new_body_path, 'rb') as handle:
+            for q in assigned_qs:
+                qinfo = qinfo_by_q[q]
+                loc = qinfo['copies'][name]
+                handle.seek(int(loc['off']))
+                written = handle.read(int(qinfo['len']))
+                if (len(written) != int(qinfo['len'])
+                        or hashlib.sha256(written).hexdigest() != qinfo['sha256']):
+                    raise OSError(
+                        'replacement disk %s quarter %d failed write verification'
+                        % (name, q))
+
+        # Confirm the prospective combination survives any one disk offline,
+        # reading and verifying every record through the new positions.
+        prospective = dict(positions)
+        prospective[name] = repl_path
+        for lost in sorted(manifest['domains']):
+            if not self._all_records_recoverable(
+                    manifest, prospective, excluded={lost}):
+                raise ValueError(
+                    'replacement combination for disk %s cannot survive losing disk %s'
+                    % (name, lost))
+
+        # Maintenance hook: a raise (or process exit here) cancels the
+        # takeover; the committed manifest still names the old location.
+        if before_switch is not None:
+            before_switch()
+
+        # Persistent switch is the single atomic commit point.
+        manifest['domains'][name]['path'] = str(repl_path)
+        manifest['switch_seq'] = int(manifest.get('switch_seq', 0)) + 1
+        self._write_archive_atomic(manifest)
+        return None

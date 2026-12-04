@@ -13,10 +13,11 @@ Python 3.9+ and the standard library. All demo tokens and log lines are syntheti
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip check
-.venv/bin/python -B -m unittest -v          # all tests (legacy + RollingExport)
+.venv/bin/python -B -m unittest -v          # all tests (legacy + RollingExport + ProtectedArchive)
 .venv/bin/python -B demo.py                 # legacy Redactor demo
 .venv/bin/python -B rolling_min_example.py   # minimal RollingExport walkthrough
 .venv/bin/python -B rolling_example.py      # fuller chain: crash, retry, pages
+.venv/bin/python -B protected_archive_example.py  # seal / fault pages / retirement / replace
 ```
 
 Expected legacy demonstration output
@@ -211,4 +212,146 @@ root/
 python3 -B -m unittest -v
 ```
 
-共 24 个测试：原 3 个 `Redactor`/`demo` 回归测试保持不变（`Redactor` 类与基线逐字一致），新增 21 个覆盖链路、进程崩溃、并发读者、分页停点、全部参数/规模边界与两个 README 示例脚本的可运行性。
+共 36 个测试：原 3 个 `Redactor`/`demo` 回归测试保持不变（`Redactor` 类与基线逐字一致），`test_rolling_export.py` 的 21 个覆盖链路、进程崩溃、并发读者、分页停点、全部参数/规模边界与两个 README 示例脚本的可运行性；`test_protected_export.py` 的 12 个覆盖三盘封存契约、`ceil(3B/4)+65536` 容量上限、每批次 `index.json` 最多打开两次、移开源导出与 `disk-a` 后的故障读页与版本策略、退役判断、`before_switch` 子进程等待/退出/重试、替盘后再失盘与等长坏数据的连续前缀行为、回调取消与 I/O 错误恢复，以及 `protected_archive_example.py` 的可运行性。
+
+---
+
+# ProtectedArchive：三盘冗余封存、故障读页、退役判断与替盘
+
+`redacted_export.ProtectedArchive(control_root)` 在不引入第三方依赖、不离开本地目录的前提下，把一份已经 `final=True` 的 `rolling-export/1` 导出封存到**一个始终可用的控制目录 + 三块调用方提供的独立空盘目录**中。封存后原始日志和源导出都可以离线：读页、退役判断和替盘只访问控制目录与三块登记盘。
+
+## 冗余布局与容量上界
+
+设全部已脱敏 `data` 顺序拼接后的总长度为 `B`。正文流按 `ceil(kB/4)` 切成四个季度块 `Q0..Q3`，按盘名升序把三块盘固定为三个角色，每块盘保存其中三个季度、每个季度恰好存两份：
+
+```text
+盘名排序 n0（如 disk-a）：Q0 Q1 Q2        （缺 Q3）
+盘名排序 n1（如 disk-b）：Q0 Q1 Q3        （缺 Q2）
+盘名排序 n2（如 disk-c）：Q0 Q2 Q3        （缺 Q1）
+```
+
+于是任意一块盘完全离线时，其余两块的并集仍覆盖全部四个季度；每块盘上只有一个 `body.bin`，其长度恰为所存三个季度之和，对任意 `B mod 4` 都不超过 `ceil(3B/4)`，加上控制元数据不占盘空间，满足每盘归档文件长度总和 `≤ ceil(3B/4) + 65536`。
+
+控制目录 `control_root/archive.json` 是唯一提交点，保存：每条记录的原始 `start/end`、`approved_revision`、脱敏长度、在正文流中的偏移与整条 SHA-256；每个季度的区间、摘要与在各盘 `body.bin` 中的偏移/长度；三个登记盘名到绝对路径的映射。盘读取失败（含目录/文件缺失）、截短（短读）和内容校验失败都被当作该份材料不可用；一条记录会尝试各季度的全部副本组合，只有整条字节重算摘要与封存摘要一致才交付。
+
+## 最小可运行例子
+
+完整脚本与下面的流程一致：`protected_archive_example.py`（`python3 -B protected_archive_example.py`，退出码 0）。下面是最小骨架：
+
+```python
+import tempfile
+from pathlib import Path
+from redacted_export import RollingExport, ProtectedArchive
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    export_root = tmp / "rolling-export"   # 已有的 final=True 基线导出
+    control = tmp / "control"              # 控制目录（由本类创建/使用）
+    disks = {name: tmp / name for name in ("disk-a", "disk-b", "disk-c")}
+    for path in disks.values():
+        path.mkdir()                       # 三个初始为空、互不包含、
+                                           # 与控制目录分离的绝对目录
+    archive = ProtectedArchive(control)
+    # seal 返回 None；domains 是恰好三个盘名 -> 绝对目录路径的映射。
+    archive.seal(export_root, {n: str(p) for n, p in disks.items()})
+
+    # 之后源导出与 disk-a 都可以移走；只需 control + 登记盘。
+    import shutil
+    shutil.move(str(export_root), str(tmp / "export-offline"))
+    shutil.move(str(disks["disk-a"]), str(tmp / "disk-a-offline"))
+
+    reader = ProtectedArchive(control)     # 重新构造：只认控制目录登记的位置
+    page = reader.read_page(0, 1, 64, 256 * 1024)
+    print(page["reason"], len(page["records"]), page["next_offset"])
+    # eof 12 ... （按实际记录数）
+
+    # 同一旧记录偏移上的高版本调用仍先命中策略停点
+    # （cross_start 换成导出中跨切点记录的原始 start；这里用 0 演示）：
+    blocked = reader.read_page(0, 2, 64, 256 * 1024)
+    print(blocked["reason"], blocked["next_offset"])   # policy_blocked 0
+
+    print(reader.retirement_check())
+    # {'ready': False, 'blocked_if_lost': ['disk-b', 'disk-c']}
+```
+
+`protected_archive_example.py` 的实际关键输出（合成数据、确定性）：
+
+```text
+seal result: None
+sealed records: 34 body B= 60117 per-disk cap= 110624
+disk storage: disk-a bytes= 45088 within_cap= True
+disk storage: disk-b bytes= 45088 within_cap= True
+disk storage: disk-c bytes= 45088 within_cap= True
+fault read: records= 34 exact_match= True stop= eof
+high revision at old cross offset: policy_blocked cursor= 32
+retirement check with disk-a gone: {'ready': False, 'blocked_if_lost': ['disk-b', 'disk-c']}
+cancelled takeover preserved error: maintenance cancelled before switch
+retirement after cancel: {'ready': False, 'blocked_if_lost': ['disk-b', 'disk-c']}
+retry replace result: None
+retirement after takeover: {'ready': True, 'blocked_if_lost': []}
+corrupt disk page stop: archive_unavailable cursor= 4494 delivered_prefix= 26 prefix_matches= True barrier_start= 4494
+protected archive example: OK
+```
+
+盘名规则为 1–32 个英文字母、数字、`_` 或 `-`；盘路径必须是绝对路径、已存在且为空，三块盘与控制目录两两不得互相包含。参数或封存状态非法抛 `ValueError`；源/盘的真实 `OSError` 原样抛出。
+
+为大量小批次优化：一次 `seal` 先逐批打开一次 `batches/bXXXXXX/index.json` 汇总 `B` 并保留条目，再逐批打开 `data.bin` 流式复制，因此**每个已提交批次的 `index.json` 在一次封存中最多打开两次（本实现恰好一次）**，且不把整块正文读入内存（单条记录按既有 8 KiB 原始记录上限对应的脱敏长度读取并逐条哈希）。
+
+## `read_page`：与 RollingExport 相同的停点，新增 `archive_unavailable`
+
+签名、参数范围（`min_revision ∈ {1,2}`、`max_records ∈ [1,64]`、`max_bytes ∈ [1,256 KiB]`、偏移必须是已提交记录起点或封存时的 `committed_offset`）、页结构与停点优先级与 `RollingExport.read_page` 完全一致，边界使用封存时的最终边界（封存要求源导出 `final=True`，所以正常到尾为 `eof`）：
+
+| 顺序 | 条件 | `reason` | 游标 |
+|---|---|---|---|
+| 1 | 没有更多记录 | `eof` | `committed_offset` |
+| 2 | 已交付条数达到 `max_records` | `record_limit` | 下一条记录 `start` |
+| 3 | 下一条 `approved_revision < min_revision` | `policy_blocked` | 该条 `start` |
+| 4 | 下一条脱敏长度超过剩余字节额度 | `byte_limit` | 该条 `start` |
+| 5 | 以上停点都不适用，但下一条无法从盘材料还原并通过整条校验 | `archive_unavailable` | 该条 `start` |
+
+关键顺序保证：**先用控制元数据按原优先级决定该条是否应交付（版本不足仍是 `policy_blocked`，字节额度按封存长度判定），通过后才读取正文并还原校验**。出现 `archive_unavailable` 时，本页此前已交付的整条记录原样保留，`next_offset` 停在这条尚未交付记录的原始起点；修复盘或替盘后用同一游标重试即可，不会跳过或重复。一次 `read_page`（以及一次 `retirement_check`）在调用开始时加载一次清单并固定一组盘位置快照，调用中途即使盘目录被切换也沿用同一组位置。
+
+等长坏数据场景的行为（`test_protected_export.py` 完整复现）：移走 `disk-b` 后存活组合为新 `disk-a` + `disk-c`；把 `disk-c/body.bin` 覆写成等长坏字节后，`Q3` 失去所有可校验副本，分页只交付坏区之前的连续可校验前缀，停在第一条跨入 `Q3` 的记录的原始起点。
+
+## `retirement_check()`：现在能交齐 ≠ 还能再丢一块
+
+```python
+ProtectedArchive(control).retirement_check()
+# -> {"ready": bool, "blocked_if_lost": [盘名, ...]}
+```
+
+检查在调用开始时固定一组已提交盘位置，并且**实际读取、重组、逐条校验全部记录**：对三个登记盘名分别假设它再离线一次，用其余两块盘尝试还原全部记录；只要有一条记录失败，就把该假设移除的盘名加入 `blocked_if_lost`，按盘名升序返回；列表为空时 `ready=True`。
+
+两种判断必须分开理解：
+
+- 当前 `disk-a` 已被移走、`disk-b/disk-c` 两块仍能交齐全部记录时，`retirement_check()` 返回 `{'ready': False, 'blocked_if_lost': ['disk-b', 'disk-c']}`——因为再假设失去 `disk-b` 就只剩 `disk-c`（`Q1` 无副本），反之亦然；此时不应退役采集机上的最后一份导出。
+- 替盘成功、三块盘都健康后返回 `{'ready': True, 'blocked_if_lost': []}`。
+- 接管后再移走 `disk-b`，读页仍能由新 `disk-a` + `disk-c` 交齐，但检查重新返回 `['disk-a', 'disk-c']`（排序后），再次拒绝退役。
+
+## `replace_domain(name, replacement, *, before_switch=None)`：替盘与取消后的继续
+
+把已登记盘名 `name` 接管到另一个**独立的绝对空目录** `replacement`：
+
+1. 从其余两个登记盘读取该盘所负责季度的材料（每个季度按摘要校验， donors 按名排序逐个尝试），按与旧盘完全相同的偏移布局写入 `replacement/body.bin`，`flush+fsync` 后读回逐季度校验长度与 SHA-256；其余两盘内容只读不写（测试断言其字节不变）。原盘离线也能完成。
+2. 用“新位置 + 其余两盘”的前瞻组合，对三个盘名逐一做“再失一块”的全量还原校验；任一场景不能交齐则抛 `ValueError`，不切换。
+3. 若提供了无参 `before_switch`，在此刻调用一次（新盘材料已写入并核验、切换尚未发生）。回调可以抛任意异常取消接管——异常原样透传；此时控制清单仍指向旧位置，独立读者按旧盘组合读页和 `retirement_check()` 结果不变。
+4. 回调正常返回后，用一次原子 `os.replace` 更新 `archive.json` 中该盘的绝对路径并递增 `switch_seq`。成功返回 `None`；重开 `ProtectedArchive(control)` 即使用新目录。
+
+**从取消的接管继续**：无论取消来自 `before_switch` 抛异常、准备阶段 `OSError`，还是切换前进程被杀/退出，控制清单都没有改动，重开仍使用此前登记的位置；作废的新目录里可能留下已写好的 `body.bin`，不要再复用它——**另建一个空目录作为 `replacement` 重新调用 `replace_domain` 即可**。`protected_archive_example.py` 演示了第一次回调 `raise RuntimeError('maintenance cancelled before switch')` 后用 `disk-a-new-2` 重试成功；`test_protected_export.py` 还用子进程驱动 `protected_replace_driver.py` 复现“回调中等待 → 独立对象核对交付与退役结果 → 进程在回调点 `os._exit(42)` → 重开核对旧登记 → 换空目录重试成功”的完整链路：
+
+```sh
+python3 -B protected_archive_example.py
+python3 -B -m unittest test_protected_export -v
+```
+
+## 目录与文件
+
+```text
+control_root/
+  archive.json            # ProtectedArchive 唯一提交点（元数据 + 校验 + 盘位置）
+<disk-a>/body.bin         # 三个盘目录各只有一个正文文件（季度副本布局）
+<disk-b>/body.bin
+<disk-c>/body.bin
+```
+
+盘目录与控制目录由调用方提供并保证可信、每档案至多一个写者；读侧每次调用重读控制清单快照，因此写者替盘的原子切换与只读调用方可并发。
