@@ -24,6 +24,7 @@ import shutil
 import struct
 import tempfile
 import zipfile
+from bisect import bisect_right
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -619,6 +620,17 @@ _ARCHIVE_BODY_NAME = 'body.bin'
 _ARCHIVE_DOMAIN_COUNT = 3
 _DISK_NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
 
+# Retention compaction (ProtectedArchive.compact).
+_COMPACT_STATE_NAME = 'compact-request.json'
+_COMPACT_STATE_FORMAT = 'compact-request/1'
+_COMPACT_LAYOUT = 'thirds/1'
+COMPACT_MAX_RANGES = 2048
+# Every body read issued while migrating or repairing a compacted archive is
+# bounded to this size (the task's 128 KiB per-read limit).
+_BODY_READ_CHUNK = 128 * 1024
+# Per-target-disk slack in the compact occupancy bound.
+_COMPACT_DISK_SLACK = 4096
+
 
 class _RecordMaterialUnavailable(Exception):
     """Internal signal: a sealed record has no verifiable disk material."""
@@ -967,11 +979,32 @@ class ProtectedArchive:
 
     # -- material reconstruction -------------------------------------------
 
+    @staticmethod
+    def _read_exact_chunks(handle, length, chunk_size=_BODY_READ_CHUNK):
+        """Read exactly ``length`` bytes from an open binary handle.
+
+        Each underlying ``read`` request is at most ``chunk_size`` bytes so
+        callers (notably compact migration and post-compaction disk rebuild)
+        never issue a single body read larger than 128 KiB.  Returns the
+        assembled bytes; a short stream yields fewer bytes than requested.
+        """
+        parts = []
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(remaining, chunk_size))
+            if not chunk:
+                break
+            parts.append(chunk)
+            remaining -= len(chunk)
+        return b''.join(parts)
+
     def _read_body_segment(self, body_path, offset, length):
         """Read exactly ``length`` bytes; short reads are truncation errors."""
+        if type(length) is not int or length < 0:
+            raise ValueError('invalid body segment length')
         with open(body_path, 'rb') as handle:
             handle.seek(offset)
-            chunk = handle.read(length)
+            chunk = self._read_exact_chunks(handle, length)
         if len(chunk) != length:
             raise OSError('truncated archive body: %s' % body_path)
         return chunk
@@ -1050,6 +1083,10 @@ class ProtectedArchive:
 
     def _all_records_recoverable(self, manifest, positions, excluded=frozenset()):
         for record in manifest['records']:
+            # Compacted archives keep expired records only as boundary
+            # metadata; their body material was deliberately removed.
+            if record.get('expired'):
+                continue
             try:
                 self._reconstruct_record(manifest, positions, record, excluded)
             except _RecordMaterialUnavailable:
@@ -1063,11 +1100,17 @@ class ProtectedArchive:
 
         Parameter ranges, page shape, offset rules and stop-point priority
         are identical to ``RollingExport.read_page``; the terminal boundary
-        is the seal-time final boundary (``eof``).  If every original stop
-        condition is passed but the next record cannot be reassembled and
-        verified, the page returns ``archive_unavailable`` with the already
-        delivered whole records retained and ``next_offset`` at the start
-        of the undelivered record.
+        is the seal-time final boundary (``eof``).  A compacted archive may
+        contain expired records kept only as boundary metadata: calling from
+        one of their original starts (or reaching one after the eof/
+        record-limit checks) returns ``retention_gap`` with the already
+        collected records retained and ``next_offset`` at the first retained
+        record after the contiguous expired run, or the original final
+        boundary.  For retained records the original policy / byte-budget /
+        material-failure stop order is unchanged; if the next retained record
+        cannot be reassembled and verified the page returns
+        ``archive_unavailable`` with the delivered whole records retained and
+        ``next_offset`` at the start of the undelivered record.
         """
         _validate_page_arguments(offset, min_revision, max_records, max_bytes)
 
@@ -1109,6 +1152,23 @@ class ProtectedArchive:
                 break
 
             record = records_meta[position]
+
+            # Retention stop comes right after eof/record_limit and before
+            # revision/byte/material checks: expired bodies are gone and an
+            # expired start must report the gap even with a zero-ish budget
+            # or a high revision threshold.  Skip the whole contiguous run of
+            # expired boundary records and resume at the next retained one.
+            if record.get('expired'):
+                gap_end = position
+                while (gap_end < len(records_meta)
+                       and records_meta[gap_end].get('expired')):
+                    gap_end += 1
+                if gap_end < len(records_meta):
+                    next_offset = int(records_meta[gap_end]['start'])
+                else:
+                    next_offset = committed_offset
+                reason = 'retention_gap'
+                break
 
             # Original stop priority: policy and byte budget are decided from
             # sealed metadata BEFORE any body material is read.
@@ -1246,7 +1306,9 @@ class ProtectedArchive:
                 qinfo = qinfo_by_q[q]
                 loc = qinfo['copies'][name]
                 handle.seek(int(loc['off']))
-                written = handle.read(int(qinfo['len']))
+                # Chunked reads keep every body read at or below 128 KiB even
+                # for the larger thirds layout produced by compact().
+                written = self._read_exact_chunks(handle, int(qinfo['len']))
                 if (len(written) != int(qinfo['len'])
                         or hashlib.sha256(written).hexdigest() != qinfo['sha256']):
                     raise OSError(
@@ -1274,6 +1336,462 @@ class ProtectedArchive:
         manifest['switch_seq'] = int(manifest.get('switch_seq', 0)) + 1
         self._write_archive_atomic(manifest)
         return None
+
+    # -- retention compaction ----------------------------------------------
+
+    def _compact_state_path(self):
+        return self.root / _COMPACT_STATE_NAME
+
+    def _load_compact_state(self):
+        """Load the durable compact-request binding (metadata only).
+
+        Missing state means no request has ever been bound here.  A present
+        state is the first validated request and pins the only request that
+        may retry before the archive switch.
+        """
+        try:
+            with self._compact_state_path().open('rb') as handle:
+                state = json.load(handle)
+        except FileNotFoundError:
+            return None
+        if not isinstance(state, dict) or state.get('format') != _COMPACT_STATE_FORMAT:
+            raise ValueError('invalid compact request state in %s' % self.root)
+        return state
+
+    def _write_compact_state(self, state):
+        self.root.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix='.compact-state-', suffix='.tmp',
+                                        dir=str(self.root))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(json.dumps(state, separators=(',', ':'),
+                                        sort_keys=True).encode('utf-8'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._compact_state_path())
+            _fsync_directory(self.root)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _canonical_compact_ranges(expired_ranges, manifest):
+        """Validate and normalize ``expired_ranges`` against sealed boundaries.
+
+        Returns a tuple of ``(start, end)`` plain-int pairs.  Booleans are
+        rejected as integers; the sequence has 1–2048 strictly increasing,
+        non-overlapping half-open ranges whose both endpoints are original
+        record boundaries (the final boundary included).
+        """
+        if not isinstance(expired_ranges, (list, tuple)):
+            raise ValueError(
+                'expired_ranges must be a list of 1–2048 [start, end) pairs')
+        if not 1 <= len(expired_ranges) <= COMPACT_MAX_RANGES:
+            raise ValueError('expired_ranges must contain between 1 and 2048 ranges')
+
+        boundaries = {int(manifest['committed_offset'])}
+        for record in manifest['records']:
+            boundaries.add(int(record['start']))
+            boundaries.add(int(record['end']))
+
+        normalized = []
+        previous_end = None
+        for pair in expired_ranges:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError('each expired range must be a [start, end) pair')
+            start, end = pair
+            # type(...) is int explicitly: bool is a subclass of int and is
+            # rejected everywhere in this module's integer contracts.
+            if type(start) is not int or type(end) is not int:
+                raise ValueError('range endpoints must be plain integers; bool is not accepted')
+            if start < 0 or end < 0 or start >= end:
+                raise ValueError('each expired range must satisfy 0 <= start < end')
+            if start not in boundaries or end not in boundaries:
+                raise ValueError(
+                    'range endpoints %d/%d must be original record boundaries'
+                    % (start, end))
+            if normalized and start <= normalized[-1][0]:
+                raise ValueError('range starts must be strictly increasing')
+            if previous_end is not None and start < previous_end:
+                raise ValueError('expired ranges must be non-overlapping')
+            normalized.append((start, end))
+            previous_end = end
+        return tuple(normalized)
+
+    @staticmethod
+    def _canonical_compact_domains(domains, manifest):
+        """Validate the three original disk-name -> new-target mapping."""
+        if not isinstance(domains, Mapping):
+            raise ValueError('domains must be a mapping of the three original disk names '
+                             'to absolute target directory paths')
+        supplied = dict(domains)
+        if len(supplied) != _ARCHIVE_DOMAIN_COUNT:
+            raise ValueError('domains must map exactly the three registered disk names')
+        registered = set(manifest['domains'])
+        paths = {}
+        for name, value in supplied.items():
+            if not _valid_disk_name(name) or name not in registered:
+                raise ValueError(
+                    'compact domains keys must be the archive\'s original disk names; '
+                    'unknown name %r' % (name,))
+            paths[name] = _absolute_path(value)
+        return paths
+
+    @staticmethod
+    def _compact_request_key(ranges, target_paths):
+        """Order-independent identity of a compact request.
+
+        The range sequence is order-significant (it is the request itself);
+        the disk-name -> path mapping is compared as a sorted set so mapping
+        key order and the ``before_switch`` callback never affect identity.
+        """
+        payload = {
+            'ranges': [[start, end] for start, end in ranges],
+            'domains': sorted((name, str(target_paths[name])) for name in target_paths),
+        }
+        return json.dumps(payload, separators=(',', ':'), sort_keys=True)
+
+    @staticmethod
+    def _classify_expired_records(manifest, ranges):
+        """Return ``(expired_indexes, expired_count, retained_bytes)``.
+
+        Because every range endpoint is a record boundary and ranges do not
+        overlap, a record is expired exactly when one range fully contains
+        its ``[start, end)`` span.  ``retained_bytes`` is the sum of retained
+        redacted record lengths including each record's original LF.
+        """
+        range_starts = [start for start, _end in ranges]
+        expired_indexes = set()
+        expired_count = 0
+        retained_bytes = 0
+        for index, record in enumerate(manifest['records']):
+            rec_start = int(record['start'])
+            rec_end = int(record['end'])
+            pos = bisect_right(range_starts, rec_start) - 1
+            is_expired = False
+            if pos >= 0:
+                range_start, range_end = ranges[pos]
+                if rec_start >= range_start and rec_end <= range_end:
+                    is_expired = True
+            if is_expired:
+                expired_indexes.add(index)
+                expired_count += 1
+            else:
+                retained_bytes += int(record['len'])
+        return expired_indexes, expired_count, retained_bytes
+
+    def compact(self, expired_ranges, domains, *, before_switch=None):
+        """Migrate this sealed archive to retention-reduced three-disk layout.
+
+        ``expired_ranges`` (1–2048 strictly increasing, non-overlapping
+        ``[start, end)`` pairs aligned to original record boundaries) marks
+        the records whose bodies are retired.  ``domains`` maps the archive's
+        three original disk names to existing empty independent target
+        directories.
+
+        Retained records keep their original offsets, approved revisions,
+        verified redacted bytes and the original final boundary; all record
+        boundaries (expired included) remain in control metadata.  The
+        retained body of total length ``B`` is laid out as three thirds with
+        every third held by two target disks and each disk holding two
+        thirds, so every target's regular-file logical total is at most
+        ``ceil(2B/3) + 4096`` and any one target disk being offline still
+        delivers every retained record.
+
+        Migration reads only retained records from the OLD disks (at most
+        ``3B`` requested body bytes in total, each read <= 128 KiB) and
+        verifies each against its sealed digest; old-disk failures, truncation
+        and equal-length corruption fall back to whichever sealed material
+        still verifies.  If any retained record cannot be verified the call
+        returns ``{"status": "archive_unavailable"}`` with the old
+        registration still in force.
+
+        After target write/verification and the prospective single-loss
+        check, the optional zero-argument ``before_switch`` is called exactly
+        once; the atomic archive manifest switch happens afterwards.  A
+        failure or process exit before the switch leaves the old registration
+        active; the same request and target directories may be retried even
+        with this attempt's leftovers.  The first request passing validation
+        binds its identity in the control directory; later calls with a
+        different request raise ``ValueError``.  A successful repeat of the
+        bound request returns the original result without touching old disks
+        or invoking the callback.
+
+        Returns ``{"status": "compacted", "retained_bytes": B,
+        "expired_records": N}`` on success.  Invalid arguments, directory
+        ownership or archive state raise ``ValueError``; genuine target
+        write, control-directory and callback exceptions propagate.
+        """
+        if before_switch is not None and not callable(before_switch):
+            raise ValueError('before_switch must be a zero-argument callable')
+
+        manifest = self._load_archive()
+        ranges = self._canonical_compact_ranges(expired_ranges, manifest)
+        target_paths = self._canonical_compact_domains(domains, manifest)
+        request_key = self._compact_request_key(ranges, target_paths)
+
+        completed = manifest.get('compact')
+        if isinstance(completed, dict) and completed.get('completed'):
+            if completed.get('request_key') == request_key:
+                # Idempotent replay: the committed result is served from
+                # control metadata alone; no disks and no callback.
+                return dict(completed['result'])
+            raise ValueError(
+                'this control directory already completed a compact under a '
+                'different request; one archive is migrated at most once')
+
+        state = self._load_compact_state()
+        retrying = state is not None
+        if state is not None and state.get('request_key') != request_key:
+            raise ValueError(
+                'a compact request is already bound to this control directory; '
+                'only the original request may be retried')
+
+        control = Path(os.path.abspath(os.fspath(self.root)))
+        old_positions = self._positions(manifest)
+
+        # Directory ownership checks.  The first bound attempt requires the
+        # targets to exist, be directories and be empty; a retry of the bound
+        # request may find this attempt's own leftovers and reuses the dirs.
+        for name, path in target_paths.items():
+            if not path.exists():
+                raise ValueError(
+                    'target disk directory for %s does not exist: %s' % (name, path))
+            if not path.is_dir():
+                raise ValueError(
+                    'target disk path for %s is not a directory: %s' % (name, path))
+        if not retrying:
+            for name, path in target_paths.items():
+                if any(path.iterdir()):
+                    raise ValueError(
+                        'target disk directory for %s must be empty: %s'
+                        % (name, path))
+
+        self._assert_disjoint(
+            [('control', control)]
+            + [('old disk %s' % name, old_positions[name])
+               for name in sorted(old_positions)]
+            + [('target %s' % name, target_paths[name])
+               for name in sorted(target_paths)])
+
+        # Durable binding before any migration work.  The atomic archive
+        # switch remains the only reader-visible commit point.
+        state_doc = {
+            'format': _COMPACT_STATE_FORMAT,
+            'request_key': request_key,
+            'ranges': [[start, end] for start, end in ranges],
+            'domains': {name: str(target_paths[name]) for name in sorted(target_paths)},
+            'phase': 'migrating',
+        }
+        self._write_compact_state(state_doc)
+
+        expired_indexes, expired_count, retained_bytes = \
+            self._classify_expired_records(manifest, ranges)
+        B = retained_bytes
+
+        # Three equal-ish thirds with ceil(kB/3) cuts; each third is stored on
+        # exactly two disks and each sorted-name disk role holds two thirds.
+        # Every two-third pair is <= ceil(2B/3) for all B mod 3.
+        cuts = [0, (B + 2) // 3, (2 * B + 2) // 3, B]
+        third_ranges = [(cuts[q], cuts[q + 1]) for q in range(3)]
+        role_pairs = ((0, 1), (0, 2), (1, 2))
+        sorted_names = sorted(target_paths)
+        domain_thirds = {
+            name: role_pairs[index] for index, name in enumerate(sorted_names)
+        }
+
+        disk_base = {}
+        disk_length = {}
+        for name in sorted_names:
+            base = 0
+            bases = {}
+            for q in domain_thirds[name]:
+                bases[q] = base
+                base += cuts[q + 1] - cuts[q]
+            disk_base[name] = bases
+            disk_length[name] = base
+
+        third_meta = []
+        third_hashes = [hashlib.sha256() for _ in range(3)]
+        for q in range(3):
+            q_start, q_end = third_ranges[q]
+            copies = {}
+            for name in sorted_names:
+                if q in disk_base[name]:
+                    copies[name] = {
+                        'off': disk_base[name][q],
+                        'len': q_end - q_start,
+                    }
+            third_meta.append({
+                'q': q,
+                'start': q_start,
+                'end': q_end,
+                'len': q_end - q_start,
+                'sha256': None,
+                'copies': copies,
+            })
+
+        body_handles = {}
+        new_records = []
+        material_failure = False
+        try:
+            for name in sorted_names:
+                body_handles[name] = open(
+                    target_paths[name] / _ARCHIVE_BODY_NAME, 'wb')
+
+            stream_pos = 0
+            for index, record in enumerate(manifest['records']):
+                record_meta = dict(record)
+                if index in expired_indexes:
+                    # Boundary metadata survives; no body is copied and no
+                    # expired bytes are ever read from the old disks.
+                    record_meta['expired'] = True
+                    new_records.append(record_meta)
+                    continue
+
+                # Reads only this retained record's own stream segments from
+                # the OLD three-disk quarter layout and verifies the whole
+                # record against its sealed digest.
+                try:
+                    data = self._reconstruct_record(
+                        manifest, old_positions, record)
+                except _RecordMaterialUnavailable:
+                    material_failure = True
+                    break
+
+                record_meta['expired'] = False
+                record_meta['stream_off'] = stream_pos
+                new_records.append(record_meta)
+
+                data_len = len(data)
+                rec_end_stream = stream_pos + data_len
+                for q in range(3):
+                    q_start, q_end = third_ranges[q]
+                    lo = max(stream_pos, q_start)
+                    hi = min(rec_end_stream, q_end)
+                    if lo >= hi:
+                        continue
+                    segment = data[lo - stream_pos:hi - stream_pos]
+                    third_hashes[q].update(segment)
+                    segment_in_third = lo - q_start
+                    for disk_name, loc in third_meta[q]['copies'].items():
+                        out = body_handles[disk_name]
+                        out.seek(int(loc['off']) + segment_in_third)
+                        out.write(segment)
+                stream_pos = rec_end_stream
+
+            for handle in body_handles.values():
+                handle.flush()
+                os.fsync(handle.fileno())
+            for handle in body_handles.values():
+                handle.close()
+            body_handles.clear()
+        except BaseException:
+            for handle in body_handles.values():
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+            for name in sorted_names:
+                try:
+                    (target_paths[name] / _ARCHIVE_BODY_NAME).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        if material_failure:
+            # A retained record has no verifiable old material.  Remove this
+            # attempt's partial target files; the binding stays so the same
+            # request/targets can be retried after repairing old material.
+            for name in sorted_names:
+                try:
+                    (target_paths[name] / _ARCHIVE_BODY_NAME).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {'status': 'archive_unavailable'}
+
+        for q in range(3):
+            third_meta[q]['sha256'] = third_hashes[q].hexdigest()
+
+        for name in sorted_names:
+            actual_size = (target_paths[name] / _ARCHIVE_BODY_NAME).stat().st_size
+            if actual_size != disk_length[name]:
+                raise OSError(
+                    'compacted disk %s body length %d does not match layout %d'
+                    % (name, actual_size, disk_length[name]))
+
+        compact_result = {
+            'status': 'compacted',
+            'retained_bytes': B,
+            'expired_records': expired_count,
+        }
+        new_manifest = dict(manifest)
+        new_manifest['B'] = B
+        new_manifest['layout'] = _COMPACT_LAYOUT
+        new_manifest['record_count'] = len(new_records)
+        new_manifest['domains'] = {
+            name: {
+                'path': str(target_paths[name]),
+                'file': _ARCHIVE_BODY_NAME,
+                'length': disk_length[name],
+                'quarters': list(domain_thirds[name]),
+            }
+            for name in sorted_names
+        }
+        # Reuse the generic segment shape (q/start/end/len/sha256/copies);
+        # with three entries this is the compacted thirds layout.
+        new_manifest['quarters'] = third_meta
+        new_manifest['records'] = new_records
+        new_manifest['compact'] = {
+            'completed': True,
+            'request_key': request_key,
+            'ranges': [[start, end] for start, end in ranges],
+            'expired_records': expired_count,
+            'retained_bytes': B,
+            'result': compact_result,
+        }
+        new_manifest['switch_seq'] = int(manifest.get('switch_seq', 0)) + 1
+
+        new_positions = {name: target_paths[name] for name in sorted_names}
+
+        # Verification 1: read every assigned third back in bounded chunks and
+        # check its SHA-256 against the computed third digest.
+        for name in sorted_names:
+            body_path = target_paths[name] / _ARCHIVE_BODY_NAME
+            with open(body_path, 'rb') as handle:
+                for q in domain_thirds[name]:
+                    qinfo = third_meta[q]
+                    loc = qinfo['copies'][name]
+                    handle.seek(int(loc['off']))
+                    written = self._read_exact_chunks(handle, int(qinfo['len']))
+                    if (len(written) != int(qinfo['len'])
+                            or hashlib.sha256(written).hexdigest() != qinfo['sha256']):
+                        raise OSError(
+                            'compacted disk %s third %d failed write verification'
+                            % (name, q))
+
+        # Verification 2: every retained record reassembles and passes its
+        # original whole-record digest under each single-target-disk loss.
+        for lost in sorted_names:
+            if not self._all_records_recoverable(
+                    new_manifest, new_positions, excluded={lost}):
+                raise OSError(
+                    'compacted target combination cannot survive losing disk %s'
+                    % lost)
+
+        # Migration target verification is complete; the registration switch
+        # has not happened, so concurrent readers still use the old manifest.
+        if before_switch is not None:
+            before_switch()
+
+        # Single atomic commit point: readers see either the old archive
+        # manifest (old disks) or this compacted manifest (new targets).
+        self._write_archive_atomic(new_manifest)
+        self._compact_state_path().unlink(missing_ok=True)
+        _fsync_directory(self.root)
+        return dict(compact_result)
 
 
 # ---------------------------------------------------------------------------
@@ -1588,9 +2106,16 @@ def publish_incident(archives, candidates, destination, *,
 
     Archive record metadata (revision and exact body length) comes from the
     sealed ``ProtectedArchive`` control directories, never from the caller's
-    nominations.  Records whose body material is currently unreadable are
-    excluded for the rest of this call and the whole plan is re-optimized
-    over the remaining candidates.
+    nominations.  Nominations may reference records retired by
+    ``ProtectedArchive.compact``: feasibility is first judged with all sealed
+    metadata (``no_plan`` when nothing qualifies), then expired nominations
+    are excluded; if the original request had a plan but no retained-only
+    plan exists the call returns ``retention_blocked`` without reading any
+    body.  Otherwise the best retained plan is selected and records whose
+    body material is currently unreadable are excluded for the rest of this
+    call with the whole plan re-optimized over the remaining retained
+    candidates; only when every retained plan fails on material faults does
+    the call return ``archive_unavailable``.
     """
     if not isinstance(archives, Mapping) or not 1 <= len(archives) <= _INCIDENT_MAX_ARCHIVES:
         raise ValueError('archives must map 1 to 16 archive names to control roots')
@@ -1637,14 +2162,40 @@ def publish_incident(archives, candidates, destination, *,
             int(record['len']),
         ))
 
-    grouped = _group_candidates(parsed, role_list, min_revision)
+    # Expired records survive only as control metadata after a compact; their
+    # bodies are gone and must never be read.  Collect their identities from
+    # every opened sealed manifest (uncompacted archives have none).
+    expired_identities = set()
+    for archive_name, (_handle, _manifest, _positions, record_by_start) \
+            in archive_handles.items():
+        for start, sealed_record in record_by_start.items():
+            if sealed_record.get('expired'):
+                expired_identities.add((archive_name, start))
+
+    # First judge feasibility with ALL original sealed metadata, exactly as
+    # the pre-retention contract: no qualifying combination at all stays
+    # no_plan and no body is touched.
+    grouped_all = _group_candidates(parsed, role_list, min_revision)
+    chosen_all = _select_plan(grouped_all, max_bytes)
+    if chosen_all is None:
+        return {'status': 'no_plan'}
+
+    # Retention gate: drop expired nominations and optimize over the retained
+    # candidates only.  If the original request had a plan but every plan now
+    # needs an expired record, report retention_blocked without reading any
+    # body (expired or otherwise).
+    parsed_retained = [
+        entry for entry in parsed
+        if (entry[0], entry[1]) not in expired_identities
+    ]
+    grouped = _group_candidates(parsed_retained, role_list, min_revision)
     chosen = _select_plan(grouped, max_bytes)
     if chosen is None:
-        return {'status': 'no_plan'}
+        return {'status': 'retention_blocked'}
 
     # Re-verify and fetch whole record bodies through ProtectedArchive; any
     # record that currently has no verifiable material is excluded and the
-    # full plan is re-optimized over the remaining candidates.
+    # full plan is re-optimized over the remaining RETAINED candidates.
     verified = {}
     excluded = set()
 
