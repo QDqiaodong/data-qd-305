@@ -13,7 +13,7 @@ Python 3.9+ and the standard library. All demo tokens and log lines are syntheti
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip check
-.venv/bin/python -B -m unittest -v          # all tests (legacy + RollingExport + ProtectedArchive)
+.venv/bin/python -B -m unittest -v          # all tests (Redactor + Rolling + Protected + Incident)
 .venv/bin/python -B demo.py                 # legacy Redactor demo
 .venv/bin/python -B rolling_min_example.py   # minimal RollingExport walkthrough
 .venv/bin/python -B rolling_example.py      # fuller chain: crash, retry, pages
@@ -212,7 +212,7 @@ root/
 python3 -B -m unittest -v
 ```
 
-共 36 个测试：原 3 个 `Redactor`/`demo` 回归测试保持不变（`Redactor` 类与基线逐字一致），`test_rolling_export.py` 的 21 个覆盖链路、进程崩溃、并发读者、分页停点、全部参数/规模边界与两个 README 示例脚本的可运行性；`test_protected_export.py` 的 12 个覆盖三盘封存契约、`ceil(3B/4)+65536` 容量上限、每批次 `index.json` 最多打开两次、移开源导出与 `disk-a` 后的故障读页与版本策略、退役判断、`before_switch` 子进程等待/退出/重试、替盘后再失盘与等长坏数据的连续前缀行为、回调取消与 I/O 错误恢复，以及 `protected_archive_example.py` 的可运行性。
+共 59 个测试：原 3 个 `Redactor`/`demo` 回归测试保持不变（`Redactor` 类与基线逐字一致），`test_rolling_export.py` 的 21 个覆盖链路、进程崩溃、并发读者、分页停点、全部参数/规模边界与两个 README 示例脚本的可运行性；`test_protected_export.py` 的 12 个覆盖三盘封存契约、`ceil(3B/4)+65536` 容量上限、每批次 `index.json` 最多打开两次、移开源导出与 `disk-a` 后的故障读页与版本策略、退役判断、`before_switch` 子进程等待/退出/重试、替盘后再失盘与等长坏数据的连续前缀行为、回调取消与 I/O 错误恢复，以及 `protected_archive_example.py` 的可运行性；`test_incident_export.py` 的 23 个覆盖事故取证预排、证据包发布、故障重选与满额排序/分配上限。
 
 ---
 
@@ -355,3 +355,80 @@ control_root/
 ```
 
 盘目录与控制目录由调用方提供并保证可信、每档案至多一个写者；读侧每次调用重读控制清单快照，因此写者替盘的原子切换与只读调用方可并发。
+
+---
+
+# 事故取证：预排 `plan_incident` 与证据包发布 `publish_incident`
+
+值班员为每个必需角色提名多条候选记录，离线审核包对每个必需角色恰好交付一条，且这些记录必须覆盖同一个整数分钟、达到修订门槛并满足正文额度。两个新入口只使用 Python 标准库与本地目录，`Redactor`、`RollingExport`、`ProtectedArchive` 的既有入口、格式和已封存目录保持不变。
+
+## `plan_incident(candidates, *, roles, min_revision, max_bytes)`
+
+只依据传入的候选元数据求解，**不访问任何文件**。候选身份是 `(archive, start)`，同一份请求中只能提名一次；每个字典含 `archive`、`start`、`role`、`from_minute`、`to_minute`、`score`、`approved_revision`、`length`。
+
+合格方案恰好为每个必需角色选一条 `approved_revision >= min_revision` 的记录，所有记录的半开分钟区间 `[from_minute, to_minute)` 存在至少一个共同整数分钟（区间只在端点相接不算相交），且完整脱敏正文长度之和不超过 `max_bytes`（只计正文、含记录原有 LF）。择优顺序：
+
+1. 总 `score` 最大；
+2. 总正文长度最短；
+3. 共同范围的最早分钟（各 `from_minute` 的最大值）最早；
+4. 仍同分时，按角色名升序排列的 `(archive, start)` 序列取字典序最小。
+
+结果与候选输入顺序、`roles` 传入顺序无关（内部统一按角色名升序处理并输出）。无合格方案返回 `{"status": "no_plan"}`；有方案时：
+
+```python
+{
+  "status": "ready",
+  "minute": 12,                 # 共同范围最早的整数分钟
+  "total_score": 240,
+  "total_bytes": 200,
+  "selected": [                 # 按角色名升序，每项 role/archive/start
+    {"role": "gateway", "archive": "gateway-arc", "start": 380}, ...
+  ],
+}
+```
+
+满额 8 个角色各 8 条候选时为受限的分支限界搜索（8⁸ 以内的组合空间），从输入已构造好到函数返回，`tracemalloc` 相对调用前基线的新增 Python 分配峰值实测约十几 KiB，远低于 4 MiB 上限。所有整数参数（含各候选字段）都用 `type(x) is int` 排除布尔值；名称为 1–32 个 ASCII 字母、数字、下划线或连字符；`roles` 1–8 个不重复角色、每角色最多 8 条候选、一次最多涉及 16 个归档。
+
+## `publish_incident(archives, candidates, destination, *, roles, min_revision, max_bytes)`
+
+`archives` 是归档名到**现有已封存** `ProtectedArchive` 控制目录的映射（1–16 项）。这里的 `candidates` 不含 `approved_revision` 或 `length`——这两项一律取自各归档封存清单的记录元数据，调用方无法伪造；提名的 `start` 必须是该归档中既有记录的起点。未知归档名、非封存归档、不存在的记录起点或任何非法参数都抛 `ValueError` 且不更换目标。
+
+流程：
+
+1. 先按封存元数据执行与 `plan_incident` 完全相同的最优选择；低于修订门槛的记录根本不会读取正文。首次按元数据即无方案时返回 `{"status": "no_plan"}`，不动目标。
+2. 对入选记录逐条通过 `ProtectedArchive` 的三盘重组与整条 SHA-256 校验取回正文，已校验正文在本次调用内复用。某条记录当前没有任何可校验材料（`archive_unavailable`）时，**仅排除该记录**（同一归档的其他记录不受牵连），对剩余候选重新求满足全部取证条件的最优方案——因此可能连带更换其他角色的选择。原先存在方案、排除后再无合格方案时返回 `{"status": "archive_unavailable"}`。
+3. 成功时在目标父目录暂存整个 ZIP，再用一次原子 `os.replace` 发布；提交前任何失败都保留此前的目标文件，独立的目标写入错误或控制目录 I/O 错误原样抛出，调用方可重试。
+
+成功返回最终实际交付方案的 `ready` 结果（形状同 `plan_incident`）。ZIP 仅含 `manifest.json` 与每个入选角色一个 `records/{role}.bin`，成员正文是该归档的精确脱敏字节，可由标准库 `zipfile` 离线读取。`manifest.json` 内嵌同一个 `ready` 结果，且 `selected` 每项额外带原始 `end`、`approved_revision`、`length` 与该成员正文的十六进制 `sha256`；审核人只持 ZIP 即可逐条核对，无需接触源日志、词表或任何归档目录。
+
+## 最简用法
+
+完整可运行脚本见 `incident_min_example.py`（`python3 -B incident_min_example.py`）。骨架：
+
+```python
+from redacted_export import plan_incident, publish_incident
+
+# 1) 纯元数据预排（不碰文件）
+plan = plan_incident(plan_candidates, roles=['gateway', 'worker'],
+                     min_revision=2, max_bytes=512 * 1024)
+
+# 2) 用不含 revision/length 的提名发布离线证据包
+result = publish_incident(
+    {'gateway-arc': '/.../gateway/control',
+     'worker-arc': '/.../worker/control'},
+    nominations, '/.../incident-package.zip',
+    roles=['gateway', 'worker'], min_revision=2, max_bytes=512 * 1024)
+
+# 3) 离线审核：只凭 ZIP 与标准库核对
+import hashlib, json, zipfile
+with zipfile.ZipFile('/.../incident-package.zip') as package:
+    manifest = json.loads(package.read('manifest.json').decode('utf-8'))
+    for item in manifest['selected']:
+        body = package.read('records/%s.bin' % item['role'])
+        assert hashlib.sha256(body).hexdigest() == item['sha256']
+```
+
+## 验收覆盖
+
+`test_incident_export.py`（`python3 -B -m unittest test_incident_export -v`，23 个测试）从真实 `RollingExport`/`ProtectedArchive` 入口生成 gateway/worker/storage 三份合成封存归档，覆盖：最高分组合恰好用完正文额度、高分旧版本候选与分钟端点相接候选均不被选中、输入重排与角色逆序下结果不变、全参数/规模边界与布尔值拒绝；从 ZIP 核对实际记录、`sha256`、`end`/`length`/修订号与共同分钟；移开首选 gateway 记录的两块季度持有盘（同归档备用记录经剩余盘仍可读、控制目录不变）后元数据预排不变而发布整体重选并连带更换 worker/storage，再移走备用记录材料得到 `archive_unavailable` 且此前 ZIP 字节不变仍可离线打开；以及满额 8×8 候选的排序、确定性与 4 MiB 分配上限。选择器另经 4000 组随机实例与小规模全枚举的独立暴力求解逐案比对一致。
+

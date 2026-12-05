@@ -23,6 +23,7 @@ import re
 import shutil
 import struct
 import tempfile
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -1273,3 +1274,460 @@ class ProtectedArchive:
         manifest['switch_seq'] = int(manifest.get('switch_seq', 0)) + 1
         self._write_archive_atomic(manifest)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Incident evidence pre-planning and evidence-package publishing
+# ---------------------------------------------------------------------------
+
+_INCIDENT_NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+_INCIDENT_FIELDS = frozenset((
+    'archive', 'start', 'role', 'from_minute', 'to_minute', 'score',
+    'approved_revision', 'length',
+))
+_INCIDENT_PUBLISH_FIELDS = frozenset((
+    'archive', 'start', 'role', 'from_minute', 'to_minute', 'score',
+))
+_INCIDENT_MAX_ROLES = 8
+_INCIDENT_MAX_PER_ROLE = 8
+_INCIDENT_MAX_ARCHIVES = 16
+_INCIDENT_MAX_MINUTES = 1440
+_INCIDENT_MAX_SCORE = 127
+_INCIDENT_MAX_RECORD_BYTES = 81920
+_INCIDENT_MAX_START = 256 * 1024 * 1024 - 1
+_INCIDENT_MAX_PACKAGE_BYTES = 512 * 1024
+
+
+def _is_plain_int(value):
+    """All integer parameters reject bool explicitly."""
+    return type(value) is int
+
+
+def _valid_incident_name(value):
+    return isinstance(value, str) and _INCIDENT_NAME_RE.match(value) is not None
+
+
+def _parse_nomination(item, allowed_roles, known_archives, *, full_metadata):
+    """Validate one candidate dict and return a compact normalized tuple.
+
+    ``full_metadata=True`` parses the plan_incident shape (with
+    approved_revision/length); otherwise the publish_incident shape (without
+    them, they are supplied from the sealed archive later).
+    """
+    if not isinstance(item, dict):
+        raise ValueError('each candidate must be a dict')
+    required = (_INCIDENT_FIELDS if full_metadata
+                else _INCIDENT_PUBLISH_FIELDS)
+    if frozenset(item) != required:
+        raise ValueError('candidate has unexpected or missing fields')
+
+    archive = item['archive']
+    if not _valid_incident_name(archive):
+        raise ValueError('invalid archive name: %r' % (archive,))
+    if known_archives is not None and archive not in known_archives:
+        raise ValueError('unknown archive name: %r' % (archive,))
+
+    role = item['role']
+    if not _valid_incident_name(role) or role not in allowed_roles:
+        raise ValueError('candidate uses a role outside roles: %r' % (role,))
+
+    start = item['start']
+    if not _is_plain_int(start) or not 0 <= start <= _INCIDENT_MAX_START:
+        raise ValueError('start must be between 0 and 256 MiB - 1')
+
+    from_minute = item['from_minute']
+    to_minute = item['to_minute']
+    if (not _is_plain_int(from_minute) or not _is_plain_int(to_minute)
+            or not 0 <= from_minute < to_minute <= _INCIDENT_MAX_MINUTES):
+        raise ValueError('require 0 <= from_minute < to_minute <= 1440')
+
+    score = item['score']
+    if not _is_plain_int(score) or not 0 <= score <= _INCIDENT_MAX_SCORE:
+        raise ValueError('score must be between 0 and 127')
+
+    if full_metadata:
+        revision = item['approved_revision']
+        if not _is_plain_int(revision) or revision not in (1, 2):
+            raise ValueError('approved_revision must be 1 or 2')
+        length = item['length']
+        if not _is_plain_int(length) or not 1 <= length <= _INCIDENT_MAX_RECORD_BYTES:
+            raise ValueError('length must be between 1 and 81920')
+    else:
+        revision = None
+        length = None
+
+    return (archive, start, role, from_minute, to_minute, score,
+            revision, length)
+
+
+def _validate_common_request(candidates, roles, min_revision, max_bytes,
+                             known_archives, *, full_metadata):
+    if not isinstance(roles, (list, tuple)) or not 1 <= len(roles) <= _INCIDENT_MAX_ROLES:
+        raise ValueError('roles must contain 1 to 8 entries')
+    role_list = []
+    for role in roles:
+        if not _valid_incident_name(role) or role in role_list:
+            raise ValueError('roles must be 1-32 chars, unique, using letters '
+                             'digits "_" or "-"')
+        role_list.append(role)
+    # The result is independent of input order: roles are processed and
+    # reported in a single canonical ascending order.
+    role_list = sorted(role_list)
+    role_set = frozenset(role_list)
+
+    if not _is_plain_int(min_revision) or min_revision not in (1, 2):
+        raise ValueError('min_revision must be 1 or 2')
+    if (not _is_plain_int(max_bytes)
+            or not 1 <= max_bytes <= _INCIDENT_MAX_PACKAGE_BYTES):
+        raise ValueError('max_bytes must be between 1 and 512 KiB')
+
+    if not isinstance(candidates, list):
+        raise ValueError('candidates must be a list')
+
+    parsed = []
+    seen = set()
+    per_role_count = {role: 0 for role in role_list}
+    archives_seen = set()
+    for item in candidates:
+        entry = _parse_nomination(item, role_set, known_archives,
+                                  full_metadata=full_metadata)
+        identity = (entry[0], entry[1])
+        if identity in seen:
+            raise ValueError('candidate identity (archive, start) is duplicated')
+        seen.add(identity)
+        archives_seen.add(entry[0])
+        per_role_count[entry[2]] += 1
+        if per_role_count[entry[2]] > _INCIDENT_MAX_PER_ROLE:
+            raise ValueError('each role accepts at most 8 candidates')
+        parsed.append(entry)
+    if len(archives_seen) > _INCIDENT_MAX_ARCHIVES:
+        raise ValueError('a request involves at most 16 archives')
+    return role_list, parsed
+
+
+def _group_candidates(parsed, role_list, min_revision):
+    """Eligible candidates per canonical role, sorted for deterministic DFS.
+
+    Each tuple keeps
+    ``(archive, start, role, from_minute, to_minute, score, revision, length)``.
+    Higher score first, then shorter body, earlier window and the lexical
+    identity first, so the first feasible leaf already sits close to the
+    global optimum and the branch-and-bound prunes aggressively.
+    """
+    grouped = []
+    for role in role_list:
+        entries = [entry for entry in parsed
+                   if entry[2] == role and entry[6] >= min_revision]
+        entries.sort(key=lambda entry: (
+            -entry[5], entry[7], entry[3], entry[4], entry[0], entry[1]))
+        grouped.append(entries)
+    return grouped
+
+def _suffix_score_bounds(grouped):
+    """Maximum remaining score from each depth onwards (inclusive)."""
+    bounds = [0] * (len(grouped) + 1)
+    for depth in range(len(grouped) - 1, -1, -1):
+        entries = grouped[depth]
+        best_here = entries[0][5] if entries else 0
+        bounds[depth] = best_here + bounds[depth + 1]
+    return bounds
+
+
+def _suffix_min_length(grouped):
+    """Smallest record length still selectable from each depth onwards."""
+    bounds = [0] * (len(grouped) + 1)
+    for depth in range(len(grouped) - 1, -1, -1):
+        entries = grouped[depth]
+        best_here = min((entry[7] for entry in entries), default=0)
+        bounds[depth] = best_here + bounds[depth + 1]
+    return bounds
+
+
+def _suffix_min_from(grouped):
+    """Smallest from_minute still selectable from each depth onwards.
+
+    A leaf's common minute is the maximum chosen from_minute, which is at
+    least the smallest remaining from_minute; this feeds the optimistic key.
+    """
+    bounds = [0] * (len(grouped) + 1)
+    running = _INCIDENT_MAX_MINUTES
+    for depth in range(len(grouped) - 1, -1, -1):
+        entries = grouped[depth]
+        best_here = min((entry[3] for entry in entries),
+                        default=_INCIDENT_MAX_MINUTES)
+        running = min(running, best_here)
+        bounds[depth] = running
+    return bounds
+
+
+def _select_plan(grouped, max_bytes):
+    """Branch-and-bound selection shared by planning and publishing.
+
+    Optimization order for feasible plans:
+
+    1. total score descending;
+    2. total body length ascending;
+    3. earliest common minute ascending (max of chosen from_minutes);
+    4. identity tuple ``((archive, start), ...)`` in canonical role order
+       ascending.
+
+    The DFS visits each role's candidates in an order matching that priority
+    locally, and prunes a node whenever even the most optimistic feasible
+    completion cannot beat the incumbent's full ordering key.  Returns the
+    chosen entries in canonical role order, or ``None`` with no feasible plan.
+    """
+    if any(not entries for entries in grouped):
+        return None
+
+    depth_count = len(grouped)
+    score_bounds = _suffix_score_bounds(grouped)
+    min_length_bounds = _suffix_min_length(grouped)
+    min_from_bounds = _suffix_min_from(grouped)
+    chosen = [None] * depth_count
+    best = {'key': None, 'entries': None}
+
+    def visit(depth, score_sum, length_sum, lo_minute, hi_minute):
+        if depth == depth_count:
+            identities = tuple(
+                (chosen[i][0], chosen[i][1]) for i in range(depth_count))
+            # Smaller key = better, with every objective oriented directly:
+            # total score high (negated), total body short, earliest common
+            # minute, then the identity tuple lex-smallest in role order.
+            key = (-score_sum, length_sum, lo_minute, identities)
+            incumbent = best['key']
+            if incumbent is None or key < incumbent:
+                best['key'] = key
+                best['entries'] = tuple(chosen)
+            return
+
+        optimistic_score = score_sum + score_bounds[depth]
+        incumbent = best['key']
+        if incumbent is not None and -optimistic_score > incumbent[0]:
+            return
+
+        for entry in grouped[depth]:
+            entry_score = entry[5]
+            entry_length = entry[7]
+            entry_from = entry[3]
+            entry_to = entry[4]
+            new_length = length_sum + entry_length
+            if new_length > max_bytes:
+                continue
+            new_lo = entry_from if entry_from > lo_minute else lo_minute
+            new_hi = entry_to if entry_to < hi_minute else hi_minute
+            if new_lo >= new_hi:
+                continue
+
+            # Optimistic "smaller-is-better" key for the best completion
+            # below this node; prune when even it cannot beat the incumbent
+            # on the three prefix-independent objectives
+            # (score/length/minute).  Identity is a whole-tuple tie-break and
+            # is resolved exactly at each leaf rather than used for pruning,
+            # because a later leaf may replace the incumbent's identity while
+            # keeping the first three objectives equal.
+            opt_score = score_sum + entry_score + score_bounds[depth + 1]
+            opt_length = new_length + min_length_bounds[depth + 1]
+            opt_from = min(entry_from, min_from_bounds[depth + 1])
+            opt_lo = new_lo if new_lo > opt_from else opt_from
+            opt_key = (-opt_score, opt_length, opt_lo)
+            if incumbent is not None and opt_key > incumbent[:3]:
+                continue
+
+            chosen[depth] = entry
+            visit(depth + 1, score_sum + entry_score, new_length, new_lo,
+                  new_hi)
+            chosen[depth] = None
+
+    visit(0, 0, 0, 0, _INCIDENT_MAX_MINUTES)
+    return best['entries']
+
+
+def _format_ready(role_list, chosen):
+    total_score = sum(entry[5] for entry in chosen)
+    total_bytes = sum(entry[7] for entry in chosen)
+    minute = max(entry[3] for entry in chosen)
+    selected = [
+        {'role': role_list[index], 'archive': entry[0], 'start': entry[1]}
+        for index, entry in enumerate(chosen)
+    ]
+    return {
+        'status': 'ready',
+        'minute': minute,
+        'total_score': total_score,
+        'total_bytes': total_bytes,
+        'selected': selected,
+    }
+
+
+def plan_incident(candidates, *, roles, min_revision, max_bytes):
+    """Pick one eligible record per required role from candidate metadata only.
+
+    The function never touches the filesystem.  See the module-level contract
+    for the tie-breaking order; returns ``{"status": "no_plan"}`` when no
+    combination satisfies revision, common-minute and byte-budget limits.
+    """
+    role_list, parsed = _validate_common_request(
+        candidates, roles, min_revision, max_bytes, None,
+        full_metadata=True)
+    grouped = _group_candidates(parsed, role_list, min_revision)
+    chosen = _select_plan(grouped, max_bytes)
+    if chosen is None:
+        return {'status': 'no_plan'}
+    return _format_ready(role_list, chosen)
+
+
+def _destination_path(destination):
+    if not isinstance(destination, (str, os.PathLike)):
+        raise ValueError('destination must be a local file path')
+    return Path(os.fspath(destination))
+
+
+def publish_incident(archives, candidates, destination, *,
+                     roles, min_revision, max_bytes):
+    """Select, verify and atomically publish an offline-readable ZIP package.
+
+    Archive record metadata (revision and exact body length) comes from the
+    sealed ``ProtectedArchive`` control directories, never from the caller's
+    nominations.  Records whose body material is currently unreadable are
+    excluded for the rest of this call and the whole plan is re-optimized
+    over the remaining candidates.
+    """
+    if not isinstance(archives, Mapping) or not 1 <= len(archives) <= _INCIDENT_MAX_ARCHIVES:
+        raise ValueError('archives must map 1 to 16 archive names to control roots')
+    archive_handles = {}
+    for name, control_root in archives.items():
+        if not _valid_incident_name(name):
+            raise ValueError('invalid archive name: %r' % (name,))
+        if not isinstance(control_root, (str, os.PathLike)):
+            raise ValueError('archive control root must be a local directory path')
+        # Opening the sealed manifest also rejects unknown/unsealed roots.
+        handle = ProtectedArchive(control_root)
+        manifest = handle._load_archive()
+        positions = handle._positions(manifest)
+        record_by_start = {
+            int(sealed_record['start']): sealed_record
+            for sealed_record in manifest['records']
+        }
+        archive_handles[name] = (handle, manifest, positions, record_by_start)
+
+    target = _destination_path(destination)
+    role_list, parsed_nominations = _validate_common_request(
+        candidates, roles, min_revision, max_bytes,
+        frozenset(archive_handles), full_metadata=False)
+
+    # Resolve each nomination against its sealed control metadata.
+    parsed = []
+    for nomination in parsed_nominations:
+        archive_name, start = nomination[0], nomination[1]
+        _handle, manifest, _positions, record_by_start = \
+            archive_handles[archive_name]
+        record = record_by_start.get(start)
+        if record is None:
+            raise ValueError(
+                'nomination start %d is not an existing record in archive %r'
+                % (start, archive_name))
+        parsed.append((
+            archive_name,
+            start,
+            nomination[2],
+            nomination[3],
+            nomination[4],
+            nomination[5],
+            int(record['revision']),
+            int(record['len']),
+        ))
+
+    grouped = _group_candidates(parsed, role_list, min_revision)
+    chosen = _select_plan(grouped, max_bytes)
+    if chosen is None:
+        return {'status': 'no_plan'}
+
+    # Re-verify and fetch whole record bodies through ProtectedArchive; any
+    # record that currently has no verifiable material is excluded and the
+    # full plan is re-optimized over the remaining candidates.
+    verified = {}
+    excluded = set()
+
+    def rebuild_plan(current_chosen):
+        while True:
+            blocked = None
+            for entry in current_chosen:
+                identity = (entry[0], entry[1])
+                if identity in excluded:
+                    blocked = identity
+                    break
+                if identity in verified:
+                    continue
+                handle, manifest, positions, _by_start = \
+                    archive_handles[entry[0]]
+                sealed_record = _by_start[entry[1]]
+                try:
+                    data = handle._reconstruct_record(
+                        manifest, positions, sealed_record)
+                except _RecordMaterialUnavailable:
+                    blocked = identity
+                    break
+                verified[identity] = data
+            if blocked is None:
+                return current_chosen
+            excluded.add(blocked)
+            remaining = [
+                [entry for entry in entries
+                 if (entry[0], entry[1]) not in excluded]
+                for entries in grouped
+            ]
+            current_chosen = _select_plan(remaining, max_bytes)
+            if current_chosen is None:
+                return None
+            # The blocked identity is now excluded from every remaining plan,
+            # so the next iteration either verifies new material or excludes
+            # another record; the loop always terminates.
+
+    chosen = rebuild_plan(chosen)
+    if chosen is None:
+        return {'status': 'archive_unavailable'}
+
+    ready = _format_ready(role_list, chosen)
+    manifest_selected = []
+    for index, entry in enumerate(chosen):
+        identity = (entry[0], entry[1])
+        data = verified[identity]
+        _handle, _manifest, _positions, by_start = archive_handles[entry[0]]
+        sealed_record = by_start[entry[1]]
+        manifest_selected.append({
+            'role': role_list[index],
+            'archive': entry[0],
+            'start': entry[1],
+            'end': int(sealed_record['end']),
+            'approved_revision': int(sealed_record['revision']),
+            'length': int(sealed_record['len']),
+            'sha256': hashlib.sha256(data).hexdigest(),
+        })
+
+    package_manifest = dict(ready)
+    package_manifest['selected'] = manifest_selected
+    manifest_bytes = json.dumps(
+        package_manifest, separators=(',', ':'), sort_keys=True).encode('utf-8')
+
+    # Stage the whole package next to the target and publish with one atomic
+    # replace; any failure before the replace leaves the previous target file
+    # untouched and the original I/O exception propagates to the caller.
+    fd, tmp_name = tempfile.mkstemp(prefix='.incident-', suffix='.zip.tmp',
+                                    dir=str(target.parent))
+    staged = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as raw:
+            with zipfile.ZipFile(raw, 'w', compression=zipfile.ZIP_DEFLATED) as package:
+                package.writestr('manifest.json', manifest_bytes)
+                for index, entry in enumerate(chosen):
+                    package.writestr(
+                        'records/%s.bin' % role_list[index],
+                        verified[(entry[0], entry[1])])
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(staged, target)
+        _fsync_directory(target.parent)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return ready
