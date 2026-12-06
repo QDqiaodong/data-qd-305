@@ -202,6 +202,31 @@ root/
 3. 提交是单清单原子发布，因此重试会交齐该批且每条记录只有一份；成功后再用相同参数重试会因为偏移已推进而成为空操作（或命中 final 原请求重试），不会产生重复记录。
 4. 写进程硬退出的验证见 `test_rolling_export.py::ProcessExitCrashTests`（子进程 `os._exit(42)` 后独立重开只看到旧提交，重试得到跨切点记录且仅一次）；写进程卡在源读取时读者仍可读旧提交见 `BlockedWriterConcurrentReaderTests`。
 
+## 三副本接管：预检 `plan_failover` 与接管发布 `apply_failover`
+
+采集机故障后，值班组手上有三份可能截短或分叉的原始日志副本。两个新入口在**不改变普通单源导出入口、批次格式与已存记录**的前提下，让同一份 `RollingExport` 通过多数证明继续脱敏导出。仅使用标准库、本地目录与既有读页格式；`rotate`、`state`、`read_page` 在接管后照常工作。
+
+### `plan_failover(sources, end, *, final=False, chunk_size=8192)`
+
+`sources` 是固定键 `a`、`b`、`c` 到可定位二进制读对象或 `None` 的映射；两个调用可以传不同对象，副本只在单次调用内稳定。预检**不修改导出**，返回可跨进程原样传递的 JSON 字典。
+
+- 每份副本从当前 `committed_offset` 独立按 LF 划分原始记录，逐字节推进连续前缀。只有至少两份副本在**同一个绝对起点**持有字节完全相同的整条记录（原始字节相同，脱敏结果相同不算）才确认该条；一致的两份可以逐条改变。分叉副本只有自身记录边界与待确认起点重合时才能投票。
+- 短读有进展时继续；提前 EOF、单份副本 `OSError` 或读到超长记录（>8 KiB）只令该份副本从非法/不完整记录起退役，先前已确认记录仍有效。读对象返回非字节或超过本次请求大小是调用方违约，抛 `ValueError`。
+- 停在首个不能确认的起点，绝不越过缺口（`reason="quorum_gap"`）；全部可观察字节都有同意时为 `complete`。`final=True` 时恰好到 `end` 的非空无 LF 尾部按整条记录确认；否则两份一致的无 LF 尾部只确认观察字节（计划的 `tail`，不推进 `committed_offset`）。
+- 计划含 `records`（按序的 `start/end/小写十六进制 sha256`，摘要针对原始整条记录）、`tail`（同字段或 `None`）、`committed_offset`、`observed_end`、`reason`、`final`，并通过 `root` 与 `base`（预检时的已提交状态，含词表切点 `vocab_cut` 与观察尾部证明）绑定此导出。只有 `final=True` 且完整确认到 `end` 时计划的 `final` 才为真。
+- 上限与 `advance` 一致：窗口最多 1 MiB（`end - committed_offset`）、每次最多 128 条完整记录、`chunk_size` 为 1–8192 的纯 `int`（布尔拒绝）、`end >= observed_end`。
+
+### `apply_failover(sources, plan, *, chunk_size=8192, before_commit=None)`
+
+- 每条完整记录与观察尾部都从**当前副本**重新取字节，逐条校验边界、长度与原始 SHA-256，一份符合证明即可，相邻各条可来自不同副本；当前多数分叉不能替代原证明。任何一项补不齐返回 `material_unavailable`，整次不推进。
+- 若计划覆盖不到此前已观察的原始边界，或首条材料无法证明直到旧 `observed_end` 的全部旧尾部字节一致，返回 `observed_prefix_conflict`；检查以持久确认的原始尾部证明为准（只存长度与摘要），预检多数不能覆盖这段已观察原文。有待比对材料读不到时优先 `material_unavailable`，但计划本身覆盖不足可先拒绝。
+- 沿用现有绝对起点选词表、同起点最长匹配与跨切点完整匹配；整条记录的 `approved_revision` 取起点所在版本。所有成功交付、偏移、结束状态与观察尾部证明在一次原子清单替换中一起发布。
+- 返回 `{"status": ..., "state": ...}`，`status` 为 `committed`、`stale_plan`、`material_unavailable` 或 `observed_prefix_conflict`。词表已切换或状态已推进后用旧计划返回 `stale_plan`；刚成功的同一计划对象在状态未再变时可原样重试，返回同一成功结果且不再读源。`before_commit` 在暂存完毕、提交尚未生效时调用一次；回调中退出后独立重开只看到旧提交，原计划可重试。
+- 资源计量：每个副本每次调用至多在开始定位一次，此后顺序读取、不重复请求已返回字节、不读越 `end`、单请求不超过 `chunk_size`；`tracemalloc` 相对进入前基线的新增 Python 峰值不超过 2 MiB；原始正文不落盘（观察尾部只持久保存长度与摘要）；本次新增普通文件逻辑长度总和不超过 `10 × (计划 committed_offset − 原 committed_offset) + 256 KiB`。
+
+验证见 `test_failover_export.py`（`python3 -B -m unittest test_failover_export -v`，32 个测试），覆盖逐档多数、分叉边界投票、截短/超长/单副本故障、观察尾部与 final 收尾、跨副本取料、四种返回状态、`before_commit` 子进程退出与跨进程重试、单定位/有界短读计量、2 MiB 内存峰值、磁盘占用预算与 1,024 批次上限。
+
+
 ## 合成日志验证场景
 
 `rolling_scenario.py` 构造任务要求的完整链路：先提交两条完整旧记录和跨切点记录的前半段（切点落在旧词表 `over`/`overlong` 长短重叠对的长匹配内部），随后 `rotate` 到含 `newrule` 与高频短词 `x` 的版本 2；下一批在读完跨切点记录字节后注入源故障（进程级 `os._exit` 另由 `rolling_crash_driver.py` 执行）；独立读者在写进程停住与退出重开后都只看到先前完整记录且切点仍在；重试从原提交偏移开始，跨切点记录按起点正确混合脱敏且只出现一次；同一跨切点偏移分别按版本 1/2 读取，版本 2 在该条前 `policy_blocked`，下一记录边界可读版本 2 新记录；小字节额度下 `byte_limit` 游标不动；110 条 `x`×4000 的高频记录使重试批原始数据为 440,171 字节（< 1 MiB）而脱敏正文为 4,400,179 字节（> 4 MiB），`tracemalloc` 测得 `advance` 内 Python 分配峰值约 252 KiB（预算 4 MiB），末条记录完整可读。

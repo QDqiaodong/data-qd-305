@@ -15,6 +15,10 @@ arbitrary binary input, replacement counting and atomic whole-file output.
   ``observed_end`` and switches later matching to vocabulary version 2.
 * ``read_page(...)`` serves consecutive committed records from the export
   directory alone, with explicit stop reasons and revision policy.
+* ``plan_failover(...)`` prechecks the quorum-confirmable prefix of three
+  possibly truncated or forked log replicas without modifying the export.
+* ``apply_failover(...)`` publishes the proven prefix through the takeover
+  entry, reusing the same batches, manifest and page format as ``advance``.
 """
 import hashlib
 import json
@@ -52,6 +56,11 @@ _VOCAB2_NAME = 'vocab-2.bin'
 _BATCHES_DIR = 'batches'
 _STAGING_DIR = '.staging'
 _MANIFEST_FORMAT = 'rolling-export/1'
+
+# Three-replica quorum failover.
+_FAILOVER_KEYS = ('a', 'b', 'c')
+_FAILOVER_PLAN_FORMAT = 'rolling-failover-plan/1'
+_FAILOVER_MAX_BATCHES = 1024        # non-empty batches per takeover export
 
 
 def _validate_page_arguments(offset, min_revision, max_records, max_bytes):
@@ -227,6 +236,8 @@ class RollingExport:
 
     def __init__(self, root):
         self.root = Path(root)
+        # Same-handle replay cache of plans that already committed successfully.
+        self._failover_cache = []
 
     # -- manifest / state ---------------------------------------------------
 
@@ -290,6 +301,7 @@ class RollingExport:
             'cut': None,
             'final': False,
             'final_end': None,
+            'observed_tail': None,
             'revision': 1,
             'record_count': 0,
             'batch_seq': 0,
@@ -440,6 +452,13 @@ class RollingExport:
                         raise ValueError('one advance may complete at most 128 records')
 
             tail = bytes(pending)
+            observed_tail_proof = None
+            if tail:
+                observed_tail_proof = {
+                    'start': record_start,
+                    'end': record_start + len(tail),
+                    'sha256': hashlib.sha256(tail).hexdigest(),
+                }
             if final and tail:
                 if len(tail) > MAX_RECORD_BYTES:
                     raise ValueError('raw record exceeds 8 KiB')
@@ -487,6 +506,9 @@ class RollingExport:
             new_manifest['observed_end'] = end
             new_manifest['committed_offset'] = record_start
             new_manifest['final'] = final
+            # Only length and digest of the raw observed tail are persisted.
+            new_manifest['observed_tail'] = (
+                None if final else observed_tail_proof)
             if final:
                 new_manifest['final_end'] = end
             new_manifest['record_count'] = manifest['record_count'] + new_records
@@ -608,6 +630,675 @@ class RollingExport:
             position += 1
 
         return {'records': records, 'next_offset': next_offset, 'reason': reason}
+
+    # -- failover: three-replica quorum precheck and takeover ---------------
+
+    def plan_failover(self, sources, end, *, final=False, chunk_size=8192):
+        """Precheck the quorum-confirmable raw prefix of three log replicas.
+
+        Each replica is split into LF-delimited records independently and a
+        record is confirmed only when at least two replicas hold byte-identical
+        whole records at the same absolute start; the agreeing pair may change
+        from record to record.  The export is never modified.  Returns a JSON
+        dictionary that ``apply_failover`` (possibly in another process) can
+        use to publish the confirmed prefix.
+        """
+        if not isinstance(final, bool):
+            raise ValueError('invalid final flag')
+        manifest = self._load_manifest()
+        self._validate_failover_arguments(sources, end, chunk_size)
+        if manifest['final']:
+            raise ValueError('export is final')
+        base_committed = manifest['committed_offset']
+        base_observed = manifest['observed_end']
+        if end < base_observed:
+            raise ValueError('end must not be smaller than observed_end')
+        if end > MAX_OBSERVED_BYTES:
+            raise ValueError('export may observe at most 256 MiB of raw source bytes')
+        if end - base_committed > MAX_ADVANCE_BYTES:
+            raise ValueError('one failover request may cover at most 1 MiB')
+        if manifest['record_count'] >= MAX_COMMITTED_RECORDS:
+            raise ValueError('export may commit at most 100,000 records')
+
+        target = base_committed
+        records_out = []
+        tail_proof = None
+        readers = {}
+        heads = {}
+        saved_error = []
+        reason = 'quorum_gap'
+        # A request that reads nothing still observes the durable boundary.
+        observed_bound = max(base_observed, base_committed)
+
+        def pull(name):
+            reader = readers.get(name)
+            if reader is None:
+                source = sources[name]
+                if source is None:
+                    return ('halt', target, target, b'')
+                try:
+                    reader = _FailoverReplica(
+                        name, source, base_committed, end, chunk_size)
+                except OSError:
+                    # A positioning failure retires this single replica only.
+                    heads[name] = ('halt', target, target, b'')
+                    return heads[name]
+                readers[name] = reader
+            item = reader.next_record()
+            if reader.value_error is not None and not saved_error:
+                saved_error.append(reader.value_error)
+            return item
+
+        if end <= base_committed:
+            # No new bytes requested: the empty request can complete.
+            reason = 'complete'
+            target = base_committed
+            observed_bound = max(base_observed, base_committed)
+        elif all(source is None for source in sources.values()):
+            # No replica can offer any proof; nothing is observed beyond the
+            # durable boundary, so the empty request completes as a no-op.
+            reason = 'complete'
+            target = base_committed
+            observed_bound = max(base_observed, base_committed)
+
+        if end > base_committed and reason == 'quorum_gap':
+            while target < end:
+                # Refresh only the replicas whose cached head lies behind the
+                # record currently awaiting confirmation.
+                for name in _FAILOVER_KEYS:
+                    head = heads.get(name)
+                    if head is not None and head[0] == 'halt':
+                        continue
+                    if head is None or head[1] < target:
+                        heads[name] = pull(name)
+                # A forked replica may vote only when its own record boundary
+                # starts exactly at the record awaiting confirmation.
+                matches = {}
+                for name in _FAILOVER_KEYS:
+                    head = heads.get(name)
+                    if head is None or head[0] == 'halt' or head[1] != target:
+                        continue
+                    status, start, stop, data = head
+                    digest = hashlib.sha256(data).hexdigest()
+                    matches.setdefault((stop, digest), []).append((name, status))
+
+                chosen = None
+                for (stop, digest), voters in matches.items():
+                    if len(voters) >= 2 and (chosen is None or stop > chosen[0]):
+                        chosen = (stop, digest, voters)
+                if chosen is None:
+                    break  # first unconfirmable start: never cross the gap
+                stop, digest, voters = chosen
+                statuses = {status for _, status in voters}
+                proof = {'start': target, 'end': stop, 'sha256': digest}
+
+                # The winning heads are consumed whole records; drop them so
+                # the next round pulls the following boundary from each donor.
+                for name, _ in voters:
+                    heads.pop(name, None)
+
+                if 'tail' in statuses:
+                    if final:
+                        # A final, non-empty no-LF tail reaching end is confirmed
+                        # as the closing whole record and counted as one.
+                        if len(records_out) >= MAX_ADVANCE_RECORDS:
+                            raise ValueError(
+                                'one failover request may confirm at most '
+                                '128 records')
+                        records_out.append(proof)
+                        target = stop
+                        reason = 'complete'
+                    else:
+                        # Two identical no-LF tails reaching end confirm only
+                        # the observed bytes; the committed boundary does not
+                        # move, the observed boundary reaches ``stop``.
+                        tail_proof = proof
+                        reason = 'complete'
+                    break
+
+                if len(records_out) >= MAX_ADVANCE_RECORDS:
+                    raise ValueError(
+                        'one failover request may confirm at most 128 records')
+                records_out.append(proof)
+                target = stop
+            else:
+                reason = 'complete'
+
+            if reason == 'quorum_gap':
+                # Retain the raw observed parts of every replica that still
+                # sits at the unconfirmable start.  A head that already holds
+                # a framed (but unconfirmed) record is captured directly; a
+                # replica retired at the boundary gets one more read so a
+                # premature-EOF tail can surface as well.
+                for name in _FAILOVER_KEYS:
+                    head = heads.get(name)
+                    reader = readers.get(name)
+                    if head is None or reader is None:
+                        continue
+                    status, start, stop, data = head
+                    if status != 'halt' and start <= target < stop:
+                        reader.observed_suffix += data[target - start:]
+                        heads[name] = ('halt', stop, stop, b'')
+                    elif status == 'halt' and start == target:
+                        saved_pos = reader.pos
+                        saved_pending = bytes(reader.pending)
+                        saved_done = reader.done
+                        extra = pull(name)
+                        if extra[0] != 'halt' and extra[1] <= target < extra[2]:
+                            reader.observed_suffix += \
+                                extra[3][target - extra[1]:]
+                        reader.pos = saved_pos
+                        reader.pending = bytearray(saved_pending)
+                        reader.done = saved_done
+                        heads[name] = ('halt', extra[2], extra[2], b'')
+
+        if reason == 'complete':
+            if tail_proof is not None:
+                # A non-final quorum tail is observed, never committed.
+                observed_bound = tail_proof['end']
+            else:
+                # Records end at the committed boundary; an empty request still
+                # reports the previously durable observed boundary.
+                observed_bound = max(target, base_observed)
+        else:
+            # The observed boundary is the furthest position any replica has
+            # streamed to, never past ``end``.
+            furthest = target
+            for reader in readers.values():
+                parts = reader.observed_span(target)
+                if parts:
+                    last_stop = parts[-1][1]
+                    if last_stop > furthest:
+                        furthest = last_stop
+                if reader.pos > furthest:
+                    furthest = reader.pos
+            observed_bound = min(end, furthest)
+
+            # An observed tail proof covers the whole span
+            # ``[target, observed_bound)`` and is trusted only when at least
+            # two replicas observed byte-identical bytes over that exact span
+            # (a shorter replica cannot vouch for bytes it never saw).  Only
+            # length and digest are ever persisted.
+            if observed_bound > target:
+                span_votes = {}
+                for name in _FAILOVER_KEYS:
+                    reader = readers.get(name)
+                    if reader is None:
+                        continue
+                    blob = b''
+                    for start, stop, data in reader.observed_span(target):
+                        if stop <= target:
+                            continue
+                        blob += data
+                    if len(blob) != observed_bound - target:
+                        continue
+                    span_votes.setdefault(
+                        hashlib.sha256(blob).hexdigest(), set()).add(name)
+                for digest, voters in span_votes.items():
+                    if len(voters) >= 2:
+                        tail_proof = {
+                            'start': target,
+                            'end': observed_bound,
+                            'sha256': digest,
+                        }
+                        break
+
+        if saved_error:
+            raise saved_error[0]
+
+        plan_final = bool(final and reason == 'complete'
+                          and observed_bound == end)
+        plan = {
+            'format': _FAILOVER_PLAN_FORMAT,
+            'root': str(Path(os.path.abspath(os.fspath(self.root))).resolve()),
+            'base': {
+                'committed_offset': base_committed,
+                'observed_end': base_observed,
+                'cut': manifest['cut'],
+                'final': False,
+                'final_end': manifest.get('final_end'),
+                'revision': manifest['revision'],
+                'record_count': manifest['record_count'],
+                'batch_seq': manifest['batch_seq'],
+                'observed_tail': manifest.get('observed_tail'),
+            },
+            'vocab_cut': manifest['cut'],
+            'request_end': end,
+            'records': records_out,
+            'tail': tail_proof,
+            'committed_offset': target,
+            'observed_end': observed_bound,
+            'reason': reason,
+            'final': plan_final,
+        }
+        return plan
+
+    def apply_failover(self, sources, plan, *, chunk_size=8192,
+                       before_commit=None):
+        """Publish the prefix proven by a plan produced by ``plan_failover``.
+
+        Every confirmed record and the observed tail are re-fetched from the
+        current replicas and checked against the plan's boundaries and raw
+        SHA-256 digests; one matching replica per item is sufficient and
+        consecutive items may come from different replicas.  The whole commit
+        stays atomic: if any item cannot be materialized, nothing advances.
+        """
+        if before_commit is not None and not callable(before_commit):
+            raise ValueError('before_commit must be callable')
+        if type(chunk_size) is not int or not 1 <= chunk_size <= 8192:
+            raise ValueError('chunk_size must be between 1 and 8192')
+        if not isinstance(sources, Mapping) or len(sources) != 3 \
+                or frozenset(sources) != frozenset(_FAILOVER_KEYS):
+            raise ValueError('sources must map exactly the keys a, b, c')
+        if not isinstance(plan, Mapping):
+            raise ValueError('invalid failover plan')
+
+        # A plan that already succeeded on this handle may be replayed without
+        # touching any source as long as the committed state has not moved.
+        replayed = self._replay_committed_plan(plan)
+        if replayed is not None:
+            return replayed
+
+        manifest = self._load_manifest()
+        binding_error = self._plan_binding_error(manifest, plan)
+        if binding_error is not None:
+            return {'status': binding_error, 'state': self.state()}
+
+        base_committed = manifest['committed_offset']
+        base_observed = manifest['observed_end']
+        old_tail = manifest.get('observed_tail')
+        plan_committed = plan['committed_offset']
+        plan_observed = plan['observed_end']
+        plan_tail = plan['tail']
+        plan_final = bool(plan['final'])
+
+        # Insufficient coverage is rejectable before reading any material.
+        if plan_observed < base_observed or plan_committed < base_committed:
+            return {'status': 'observed_prefix_conflict',
+                    'state': self.state()}
+
+        items, cursor = self._plan_items(plan, base_committed)
+
+        if base_observed > base_committed:
+            # The durable proof of the previously observed raw tail must be
+            # covered by the first materialized item (a committed record or the
+            # newly observed tail).  When the request neither delivers nor
+            # re-observes any new byte, the existing boundary already covers it.
+            if items:
+                first = items[0][1]
+                if (not isinstance(old_tail, Mapping)
+                        or old_tail.get('start') != base_committed
+                        or old_tail.get('end') != base_observed
+                        or first['start'] != base_committed
+                        or first['end'] < base_observed):
+                    return {'status': 'observed_prefix_conflict',
+                            'state': self.state()}
+            elif plan_observed < base_observed:
+                return {'status': 'observed_prefix_conflict',
+                        'state': self.state()}
+
+        readers = {}
+        heads = {}
+        saved_error = []
+
+        def get_reader(name):
+            reader = readers.get(name)
+            if reader is None:
+                source = sources[name]
+                if source is None:
+                    return None
+                try:
+                    reader = _FailoverReplica(
+                        name, source, base_committed, plan['request_end'],
+                        chunk_size)
+                except OSError:
+                    # A positioning failure retires this single replica only.
+                    heads[name] = ('halt', base_committed,
+                                   base_committed, b'')
+                    return None
+                readers[name] = reader
+            return reader
+
+        fetched = []
+        for index, (kind, proof) in enumerate(items):
+            material = None
+            for name in _FAILOVER_KEYS:
+                reader = get_reader(name)
+                if reader is None:
+                    continue
+                # Drain this replica's sequential stream up to the proof's
+                # start; forked records that end before the proof start are
+                # skipped but their bytes stay consumed (never re-requested).
+                head = heads.get(name)
+                while head is None or (head[0] != 'halt'
+                                       and head[1] < proof['start']):
+                    head = reader.next_record()
+                    heads[name] = head
+                    if reader.value_error is not None and not saved_error:
+                        saved_error.append(reader.value_error)
+                status, start, stop, data = head
+                if status == 'halt' or start != proof['start']:
+                    continue
+                if stop == proof['end'] \
+                        and hashlib.sha256(data).hexdigest() == proof['sha256']:
+                    material = data
+                    heads.pop(name, None)
+                    break
+            if material is None:
+                if saved_error:
+                    raise saved_error[0]
+                return {'status': 'material_unavailable',
+                        'state': self.state()}
+            if index == 0 and base_observed > base_committed:
+                span = base_observed - base_committed
+                prefix = material[:span]
+                if len(prefix) != span \
+                        or hashlib.sha256(prefix).hexdigest() != old_tail['sha256']:
+                    return {'status': 'observed_prefix_conflict',
+                            'state': self.state()}
+            fetched.append(material)
+
+        if saved_error:
+            raise saved_error[0]
+
+        new_records = len(plan['records'])
+        state_changes = (
+            bool(items) or plan_observed != base_observed
+            or plan_committed != base_committed or plan_final
+        )
+        if not state_changes:
+            # Nothing to deliver or observe, and the end state is unchanged.
+            return {'status': 'committed', 'state': self.state()}
+
+        if manifest['record_count'] + new_records > MAX_COMMITTED_RECORDS:
+            raise ValueError('export may commit at most 100,000 records')
+        if new_records > 0 and len(manifest['batches']) >= _FAILOVER_MAX_BATCHES:
+            raise ValueError(
+                'one takeover export may commit at most 1,024 non-empty batches')
+
+        cut = manifest['cut']
+        rules_v1 = _build_rule_map(
+            _decode_literals((self.root / _VOCAB1_NAME).read_bytes()))
+        rules_v2 = None
+        if cut is not None:
+            rules_v2 = _build_rule_map(
+                _decode_literals((self.root / _VOCAB2_NAME).read_bytes()))
+
+        staging_root = self.root / _STAGING_DIR
+        staging_root.mkdir(parents=True, exist_ok=True)
+        # Single-writer contract: discard leftovers from dead attempts,
+        # including files abandoned by a previous apply of this same request.
+        shutil.rmtree(staging_root, ignore_errors=True)
+        staging_root.mkdir(parents=True, exist_ok=True)
+
+        seq = manifest['batch_seq'] + 1
+        stage = None
+        seg = None
+        entries = []
+        try:
+            batch_ref = None
+            if new_records:
+                stage = tempfile.mkdtemp(prefix='b%06d-' % seq,
+                                         dir=str(staging_root))
+                seg = open(Path(stage) / 'data.bin', 'wb')
+                for (kind, proof), material in zip(items, fetched):
+                    if kind == 'record':
+                        self._emit_record(
+                            material, proof['start'], cut,
+                            rules_v1, rules_v2, seg, entries)
+                seg.flush()
+                os.fsync(seg.fileno())
+                seg.close()
+                seg = None
+
+                with (Path(stage) / 'index.json').open('wb') as handle:
+                    handle.write(json.dumps(
+                        entries, separators=(',', ':')).encode('utf-8'))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                batches_dir = self.root / _BATCHES_DIR
+                batches_dir.mkdir(parents=True, exist_ok=True)
+                batch_dir = batches_dir / ('b%06d' % seq)
+                shutil.rmtree(batch_dir, ignore_errors=True)
+                os.rename(stage, batch_dir)
+                stage = None
+                _fsync_directory(batches_dir)
+                batch_ref = {'dir': 'b%06d' % seq, 'records': new_records}
+
+            new_manifest = dict(manifest)
+            new_manifest['observed_end'] = plan_observed
+            new_manifest['committed_offset'] = plan_committed
+            # Only length and digest of the raw observed tail are persisted;
+            # observed bytes are never written to disk as raw content.
+            new_manifest['observed_tail'] = (
+                dict(plan_tail) if plan_tail is not None else None)
+            new_manifest['final'] = plan_final
+            if plan_final:
+                new_manifest['final_end'] = plan_observed
+            new_manifest['record_count'] = \
+                manifest['record_count'] + new_records
+            if batch_ref is not None:
+                new_manifest['batch_seq'] = seq
+                new_manifest['batches'] = manifest['batches'] + [batch_ref]
+
+            # Everything is staged and verified; the commit is not yet live.
+            if before_commit is not None:
+                before_commit()
+            self._write_manifest_atomic(new_manifest)
+        except BaseException:
+            if seg is not None:
+                seg.close()
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+        result = {'status': 'committed', 'state': self.state()}
+        self._failover_cache.append({
+            'plan': plan,
+            'post': self._manifest_binding_signature(new_manifest),
+            'result': result,
+        })
+        return result
+
+    def _validate_failover_arguments(self, sources, end, chunk_size):
+        if not isinstance(sources, Mapping) or len(sources) != 3 \
+                or frozenset(sources) != frozenset(_FAILOVER_KEYS):
+            raise ValueError('sources must map exactly the keys a, b, c')
+        if type(end) is not int or end < 0:
+            raise ValueError('invalid end')
+        if type(chunk_size) is not int or not 1 <= chunk_size <= 8192:
+            raise ValueError('chunk_size must be between 1 and 8192')
+
+    def _plan_binding_error(self, manifest, plan):
+        """Return ``stale_plan`` for a valid plan bound to superseded state.
+
+        Malformed or foreign plans are caller bugs and raise ``ValueError``.
+        """
+        if plan.get('format') != _FAILOVER_PLAN_FORMAT:
+            raise ValueError('invalid failover plan')
+        planned_root = plan.get('root')
+        if not isinstance(planned_root, str) or Path(planned_root).resolve() \
+                != Path(os.path.abspath(os.fspath(self.root))).resolve():
+            raise ValueError('failover plan is bound to another export')
+        base = plan.get('base')
+        if not isinstance(base, Mapping):
+            raise ValueError('invalid failover plan')
+        signature = self._manifest_binding_signature(manifest)
+        for field, value in signature.items():
+            if base.get(field) != value:
+                return 'stale_plan'
+        if plan.get('vocab_cut') != manifest['cut']:
+            return 'stale_plan'
+        return None
+
+    @staticmethod
+    def _manifest_binding_signature(manifest):
+        return {
+            'committed_offset': manifest['committed_offset'],
+            'observed_end': manifest['observed_end'],
+            'cut': manifest['cut'],
+            'final': manifest['final'],
+            'final_end': manifest.get('final_end'),
+            'revision': manifest['revision'],
+            'record_count': manifest['record_count'],
+            'batch_seq': manifest['batch_seq'],
+            'observed_tail': manifest.get('observed_tail'),
+        }
+
+    def _replay_committed_plan(self, plan):
+        cache = getattr(self, '_failover_cache', None)
+        if not cache:
+            return None
+        manifest = self._load_manifest()
+        signature = self._manifest_binding_signature(manifest)
+        for entry in cache:
+            if entry['plan'] is plan and entry['post'] == signature:
+                return {'status': 'committed',
+                        'state': dict(entry['result']['state'])}
+        return None
+
+    @staticmethod
+    def _plan_items(plan, base_committed):
+        """Ordered (kind, proof) material list plus the ending raw cursor."""
+        items = []
+        cursor = base_committed
+        records = plan['records']
+        if not isinstance(records, list):
+            raise ValueError('invalid failover plan')
+        for proof in records:
+            if not isinstance(proof, Mapping) \
+                    or proof.get('start') != cursor \
+                    or not isinstance(proof.get('end'), int) \
+                    or proof['end'] <= cursor \
+                    or not isinstance(proof.get('sha256'), str):
+                raise ValueError('invalid failover plan')
+            items.append(('record', proof))
+            cursor = proof['end']
+        tail = plan['tail']
+        if tail is not None:
+            if not isinstance(tail, Mapping) \
+                    or tail.get('start') != cursor \
+                    or not isinstance(tail.get('end'), int) \
+                    or tail['end'] <= cursor \
+                    or not isinstance(tail.get('sha256'), str):
+                raise ValueError('invalid failover plan')
+            items.append(('tail', tail))
+            cursor = tail['end']
+        # Records end at the committed boundary; a non-final observed tail may
+        # extend beyond it up to the observed boundary.
+        record_cursor = plan['committed_offset'] if tail is None \
+            else tail['start']
+        if (tail is None and cursor != plan['committed_offset']) \
+                or (tail is not None
+                    and tail['start'] != plan['committed_offset']):
+            raise ValueError('invalid failover plan')
+        if not isinstance(plan['observed_end'], int) \
+                or plan['observed_end'] < cursor \
+                or not isinstance(plan['reason'], str) \
+                or plan['reason'] not in ('complete', 'quorum_gap'):
+            raise ValueError('invalid failover plan')
+        return items, record_cursor
+
+
+class _FailoverReplica:
+    """One bounded, sequentially read log replica for one failover call.
+
+    The source is located exactly once, at the call's start position, and is
+    read strictly in order afterwards: every returned byte stays consumed, no
+    read passes the exclusive ``limit`` and no read request exceeds
+    ``chunk_size``.  The parser yields whole LF-delimited records and at most
+    one non-LF tail; oversize records, premature EOF and single-replica
+    ``OSError`` failures retire the replica, while the records already yielded
+    remain valid proofs.
+    """
+
+    __slots__ = ('name', 'source', 'limit', 'chunk_size', 'pos', 'pending',
+                 'done', 'value_error', 'observed_suffix')
+
+    def __init__(self, name, source, start, limit, chunk_size):
+        self.name = name
+        self.source = source
+        self.limit = limit
+        self.chunk_size = chunk_size
+        self.pos = start
+        self.pending = bytearray()
+        self.done = False
+        self.value_error = None
+        # Raw bytes observed but not part of a quorum-confirmed record; kept in
+        # memory only (raw content is never staged on disk).
+        self.observed_suffix = b''
+        # The single positioning call of the call; reads follow sequentially.
+        source.seek(start)
+
+    def next_record(self):
+        """Return ``(status, start, end, data)``; status is one of the
+        ``record`` / ``tail`` / ``end`` / ``halt`` states."""
+        if self.done:
+            return ('halt', self.pos, self.pos, b'')
+        start = self.pos - len(self.pending)
+        while True:
+            newline = self.pending.find(b'\n')
+            if newline >= 0:
+                size = newline + 1
+                if size > MAX_RECORD_BYTES:
+                    self.done = True
+                    return ('halt', start, start, b'')
+                record = bytes(self.pending[:size])
+                del self.pending[:size]
+                return ('record', start, start + size, record)
+            if len(self.pending) >= MAX_RECORD_BYTES:
+                self.done = True
+                return ('halt', start, start, b'')
+            remaining = self.limit - self.pos
+            if remaining <= 0:
+                if self.pending:
+                    tail = bytes(self.pending)
+                    self.pending.clear()
+                    return ('tail', start, start + len(tail), tail)
+                self.done = True
+                return ('end', start, start, b'')
+            wanted = self.chunk_size if self.chunk_size < remaining else remaining
+            try:
+                chunk = self.source.read(wanted)
+            except OSError:
+                # Single-replica transport failure: retire this replica only.
+                self.done = True
+                return ('halt', start, start, b'')
+            if not isinstance(chunk, bytes) or len(chunk) > wanted:
+                self.done = True
+                self.value_error = ValueError(
+                    'expected bounded binary reads from replica %s' % self.name)
+                return ('halt', start, start, b'')
+            if not chunk:
+                # Premature EOF before the confirmed bound: previously yielded
+                # whole records stay valid.  Retire the replica but expose the
+                # already observed pending suffix as one final tail proof.
+                self.done = True
+                if self.pending:
+                    tail = bytes(self.pending)
+                    tail_start = self.pos - len(tail)
+                    self.pending.clear()
+                    return ('tail', tail_start, self.pos, tail)
+                return ('halt', start, start, b'')
+            self.pending.extend(chunk)
+            self.pos += len(chunk)
+
+    def observed_span(self, committed):
+        """Raw observed bytes beyond ``committed``: the framed divergent
+        heads and the not-yet-framed pending buffer, with the absolute span of
+        every part.  ``observed_suffix`` is always recorded starting exactly at
+        ``committed``; pending bytes follow it contiguously."""
+        parts = []
+        if self.observed_suffix:
+            parts.append((committed, committed + len(self.observed_suffix),
+                          self.observed_suffix))
+        if self.pending:
+            suffix_start = committed + len(self.observed_suffix)
+            parts.append((suffix_start,
+                          suffix_start + len(self.pending),
+                          bytes(self.pending)))
+        return parts
 
 
 # ---------------------------------------------------------------------------
